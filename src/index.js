@@ -717,6 +717,7 @@ client.on(Events.MessageCreate, async (message) => {
     isBot: message.author.bot,
     guildId: message.guildId,
     channelId: message.channelId,
+    parentChannelId: message.channel?.isThread?.() ? message.channel.parentId : null,
     mentionsBot,
   };
   const where = message.guild ? `${message.guild.name} #${message.channel.name}` : 'DM';

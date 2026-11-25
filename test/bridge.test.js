@@ -53,10 +53,16 @@ test('shouldHandle: quem tem o cargo é tratado como whitelist (sem precisar men
   assert.equal(shouldHandle(member, { ...config, mentionAnyone: false }), true);
 });
 
-test('shouldHandle: WATCH_CHANNEL_IDS restringe os canais', () => {
+test('shouldHandle: WATCH_CHANNEL_IDS restringe os canais e aceita threads de canais permitidos', () => {
   const msg = { authorId: 'u1', isBot: false, guildId: 'g', channelId: 'c2', mentionsBot: false };
   assert.equal(shouldHandle(msg, { ...config, watchChannelIds: ['c1'] }), false);
   assert.equal(shouldHandle(msg, { ...config, watchChannelIds: ['c1', 'c2'] }), true);
+
+  const threadInAllowed = { ...msg, channelId: 't1', parentChannelId: 'c1' };
+  const threadInBlocked = { ...msg, channelId: 't2', parentChannelId: 'c2' };
+  assert.equal(shouldHandle(threadInAllowed, { ...config, watchChannelIds: ['c1'] }), true);
+  assert.equal(shouldHandle(threadInBlocked, { ...config, watchChannelIds: ['c1'] }), false);
+  assert.equal(shouldHandle(threadInBlocked, { ...config, watchChannelIds: ['t2'] }), true);
 });
 
 test('sessionKey: guild (full) ou guild:web para whitelist/cargo, guild:public para os demais', () => {
