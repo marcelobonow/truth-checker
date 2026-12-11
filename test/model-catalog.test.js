@@ -49,6 +49,14 @@ test('buildModels: casa id sem diferenciar caixa e por alias; sem catálogo fica
   assert.deepEqual(buildModels(['x/y'], null), [{ id: 'x/y', label: 'x/y', group: null, efforts: [] }]);
 });
 
+test('buildModels: selo do catálogo entra no label (versão free e paga com o mesmo nome)', () => {
+  const catalog = [
+    { id: 'a/b', display: { label: 'A B', badge: null } },
+    { id: 'a/b:free', display: { label: 'A B', badge: 'free' } },
+  ];
+  assert.deepEqual(buildModels(['a/b', 'a/b:free'], catalog).map((m) => m.label), ['A B', 'A B [free]']);
+});
+
 test('modelsToChoices: entrada sem esforço e uma por esforço aceito', () => {
   const choices = modelsToChoices([
     { id: 'a/b', label: 'A B', efforts: ['low', 'high'] },

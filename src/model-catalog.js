@@ -52,9 +52,12 @@ export function buildModels(listedIds, catalog = null) {
   }
   return listedIds.map((id) => {
     const model = byId.get(id.toLowerCase());
+    const label = model?.display?.label ?? model?.name ?? id;
+    // Selo do catálogo ("free"): a mesma label existe na versão paga e na grátis.
+    const badge = model?.display?.badge;
     return {
       id,
-      label: model?.display?.label ?? model?.name ?? id,
+      label: badge ? `${label} [${badge}]` : label,
       group: model?.display?.group ?? null,
       efforts: Array.isArray(model?.reasoningEfforts) ? model.reasoningEfforts.map(String) : [],
     };
