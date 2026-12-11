@@ -22,7 +22,8 @@ const MODE_PROMPTS = {
     COMMON_PROMPT +
     `
 
-Neste servidor você só tem acesso às ferramentas de busca na web (WebSearch e WebFetch).` +
+Neste servidor você só tem acesso à busca e leitura de páginas na web.` +
+    ` Quando uma mensagem nova pedir para pesquisar, procurar, verificar ou buscar fontes, faça a pesquisa nesta mesma resposta usando web_search antes de redigir. Leia as fontes relevantes com web_fetch quando isso ajudar a responder. Não envie uma mensagem anunciando que vai pesquisar, nem prometa responder depois: entregue a conclusão e as fontes agora. Se não conseguir usar as ferramentas ou encontrar fontes confiáveis, diga isso claramente e responda apenas o que puder sustentar.` +
     ' Você não tem acesso a arquivos locais arbitrários nem a comandos. Porém, consegue ler arquivos enviados como anexo no Discord: arquivos de texto e código de qualquer linguagem, inclusive extensões não conhecidas quando o conteúdo for textual, além de Word (.doc e .docx), PDF (.pdf) e OpenDocument Text (.odt).',
   full: (workDir) =>
     COMMON_PROMPT +
