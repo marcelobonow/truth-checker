@@ -60,3 +60,20 @@ test('consulta sem cadastro e lista de cota renovam na virada do mês', (t) => {
   store.addUsage('123', '2026-11', 2);
   assert.deepEqual(store.list(december), [{ userId: '123', tier: 'vip', month: '2026-12', spentUsd: 0, limitUsd: 5 }]);
 });
+
+test('setUsage define o uso do mês de um usuário (cadastrando se preciso) ou de todos', (t) => {
+  const store = createUserQuotaStore(':memory:', limits);
+  t.after(() => store.close());
+  store.get('1', november);
+  store.addUsage('1', '2026-11', 0.3);
+  store.get('2', december);
+  store.addUsage('2', '2026-12', 0.7);
+  store.setTier('2', 'vip');
+
+  assert.equal(store.setUsage('3', 0.25, december), 1);
+  assert.equal(store.inspect('3', december).spentUsd, 0.25);
+
+  assert.equal(store.setUsage(null, 0, december), 3);
+  for (const id of ['1', '2', '3']) assert.equal(store.inspect(id, december).spentUsd, 0);
+  assert.equal(store.inspect('2', december).tier, 'vip');
+});

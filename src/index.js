@@ -385,6 +385,15 @@ const COMMANDS = [
     options: [{ type: ApplicationCommandOptionType.User, name: 'usuario', description: 'Usuário a consultar' }],
   },
   {
+    name: 'uso-set',
+    description: 'Admin: define o uso do mês (US$) de um usuário ou de todos (ex.: 0 para zerar)',
+    contexts: [InteractionContextType.Guild],
+    options: [
+      { type: ApplicationCommandOptionType.Number, name: 'valor', description: 'Uso do mês em US$ (0 zera)', required: true, min_value: 0 },
+      { type: ApplicationCommandOptionType.User, name: 'usuario', description: 'Usuário a alterar (vazio = todos os usuários cadastrados)' },
+    ],
+  },
+  {
     name: 'status-set',
     description: 'Admin: altera a categoria de cota de um usuário',
     contexts: [InteractionContextType.Guild],
@@ -520,7 +529,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     return;
   }
   const isAdmin = interaction.user.id === ADMIN_USER_ID;
-  if (['status', 'status-list', 'status-set'].includes(interaction.commandName) && !isAdmin) {
+  if (['status', 'status-list', 'status-set', 'uso-set'].includes(interaction.commandName) && !isAdmin) {
     await interaction.reply({ content: 'Sem permissão.', ...ephemeral });
     return;
   }
@@ -541,6 +550,29 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return;
     }
     await interaction.reply({ content: `<@${user.id}> · ${formatQuota(userQuotaStore.inspect(user.id), user.id === ADMIN_USER_ID)}`, allowedMentions, ...ephemeral });
+    return;
+  }
+  if (interaction.commandName === 'uso-set') {
+    const user = interaction.options.getUser('usuario');
+    const usd = interaction.options.getNumber('valor', true);
+    if (!Number.isFinite(usd) || usd < 0) {
+      await interaction.reply({ content: 'O valor precisa ser maior ou igual a zero.', ...ephemeral });
+      return;
+    }
+    await interaction.deferReply(ephemeral);
+    let changed;
+    try {
+      // Pela fila: não intercala com o addUsage de uma geração em andamento.
+      changed = await queue.add(() => userQuotaStore.setUsage(user?.id ?? null, usd));
+    } catch (err) {
+      logger.error({ err, userId: user?.id ?? 'todos' }, 'falha ao alterar uso da cota');
+      await interaction.editReply('Não consegui alterar o uso da cota.');
+      return;
+    }
+    logger.info({ adminId: interaction.user.id, userId: user?.id ?? 'todos', usd, alterados: changed }, 'uso da cota alterado');
+    await interaction.editReply(user
+      ? { content: `Uso atualizado. <@${user.id}> · ${formatQuota(userQuotaStore.inspect(user.id), user.id === ADMIN_USER_ID)}`, allowedMentions: { parse: [] } }
+      : `Uso do mês definido em US$ ${usd.toFixed(2).replace('.', ',')} para ${changed} usuários.`);
     return;
   }
   if (interaction.commandName === 'status-set') {

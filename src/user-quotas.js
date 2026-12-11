@@ -55,6 +55,9 @@ export function createUserQuotaStore(filePath, limits) {
   const updateUsage = db.prepare(`UPDATE user_quotas
     SET spent_microusd = CASE WHEN month = :month THEN spent_microusd ELSE 0 END + :cost, month = :month
     WHERE user_id = :userId`);
+  const upsertUsage = db.prepare(`INSERT INTO user_quotas (user_id, month, spent_microusd) VALUES (:userId, :month, :spent)
+    ON CONFLICT (user_id) DO UPDATE SET month = excluded.month, spent_microusd = excluded.spent_microusd`);
+  const updateAllUsage = db.prepare('UPDATE user_quotas SET month = :month, spent_microusd = :spent');
   const upsertTier = db.prepare(`INSERT INTO user_quotas (user_id, tier) VALUES (?, ?)
     ON CONFLICT (user_id) DO UPDATE SET tier = excluded.tier`);
 
@@ -83,6 +86,13 @@ export function createUserQuotaStore(filePath, limits) {
       if (costUsd === 0) return;
       const cost = Math.max(1, Math.round(costUsd * MICROS_PER_USD));
       updateUsage.run({ month, cost, userId });
+    },
+    // Uso do mês atual definido pelo admin (/uso-set). Sem userId, vale para
+    // todos os usuários já cadastrados; devolve quantas linhas mudaram.
+    setUsage(userId, usd, now = Date.now()) {
+      const params = { month: monthFormatter.format(now), spent: Math.round(usd * MICROS_PER_USD) };
+      const result = userId ? upsertUsage.run({ ...params, userId }) : updateAllUsage.run(params);
+      return Number(result.changes);
     },
     setTier: (userId, tier) => upsertTier.run(userId, tier),
     close: () => db.close(),

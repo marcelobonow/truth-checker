@@ -89,7 +89,9 @@ Codex em `src/settings.js`. Design original em
   `ADMIN_USER_ID`. O admin também pode usar `/status-list` para ver os 20
   usuários que mais consumiram no mês. Use `/status-list usuario:<usuário>`
   para consultar uma pessoa. Use `/status-set usuario:<usuário> categoria:<free|vip|premium>`
-  para mudar a categoria e preservar o consumo do mês. A conta de admin tem cota
+  para mudar a categoria e preservar o consumo do mês. Use
+  `/uso-set valor:<US$> [usuario:<usuário>]` para definir o consumo do mês de
+  uma pessoa ou, sem usuário, de todos os cadastrados (`valor:0` zera). A conta de admin tem cota
   ilimitada, com consumo mensal registrado e visível em `/quota` e `/status-list`.
 - O consumo renova no primeiro dia do mês, à meia-noite em `America/Sao_Paulo`.
   Ao atingir a cota, o próximo lote recebe um aviso antes de chamar o modelo.
