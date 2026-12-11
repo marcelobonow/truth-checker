@@ -16,11 +16,15 @@ REPO_DIR="${BOT_REPO_DIR:-/external/projetos/bot}"
 BRANCH="${BOT_BRANCH:-main}"
 PM2_APP="${BOT_PM2_APP:-bot}"
 
-# Sessões SSH não carregam o .bashrc: monta o PATH de nvm, npm global e pm2 aqui.
-export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+# Sessões SSH não carregam o .bashrc: monta o PATH de nvm, bun, npm global e
+# pm2 aqui (o pm2 pode estar instalado pelo bun ou pelo npm).
+export PATH="$HOME/.bun/bin:$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 if [ -s "$HOME/.nvm/nvm.sh" ]; then
   # shellcheck disable=SC1091
   . "$HOME/.nvm/nvm.sh" >/dev/null
+fi
+if command -v npm >/dev/null; then
+  PATH="$PATH:$(npm prefix -g 2>/dev/null)/bin"
 fi
 
 log() { printf '\n==> %s\n' "$*"; }

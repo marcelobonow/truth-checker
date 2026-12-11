@@ -55,6 +55,9 @@ const { backend, settings: { MODEL, EFFORT, WEB_MAX_TURNS, MODEL_CHOICES = [], M
 const dynamicModels = typeof backend.listModels === 'function';
 const featuredChoices = normalizeChoices(MODEL_CHOICES);
 let modelChoices = dynamicModels ? [] : featuredChoices;
+// Lista dinâmica: um item por modelo ({ id, label, group, efforts }), usada no
+// autocomplete do campo "modelo"; o "esforco" sugere os efforts do escolhido.
+let availableModels = [];
 let entryByValue = new Map(modelChoices.map((entry) => [choiceValue(entry), entry]));
 if (entryByValue.size !== modelChoices.length) {
   fatal(new Error('MODEL_CHOICES com valores repetidos (mesmo modelo e esforço)'));
@@ -65,6 +68,7 @@ if (!dynamicModels && modelChoices.length > 24) {
 const modelCommandsEnabled = dynamicModels || modelChoices.length > 0;
 // Lista dinâmica: entradas do catálogo, com o `nome` dos destaques que existirem.
 function setAvailableModels(models) {
+  availableModels = models;
   const names = new Map(featuredChoices.filter((e) => e.nome).map((e) => [choiceValue(e), e.nome]));
   modelChoices = modelsToChoices(models).map((entry) => ({ ...entry, nome: names.get(choiceValue(entry)) ?? entry.nome }));
   entryByValue = new Map(modelChoices.map((entry) => [choiceValue(entry), entry]));
@@ -338,7 +342,13 @@ const COMMANDS = [
             ...modelChoices.map((entry) => ({ name: choiceName(entry), value: choiceValue(entry) })),
           ],
         }),
-      }],
+      }, ...(dynamicModels ? [{
+        type: ApplicationCommandOptionType.String,
+        name: 'esforco',
+        description: 'Esforço aceito pelo modelo escolhido (vazio = padrão do modelo)',
+        required: false,
+        autocomplete: true,
+      }] : []),],
     },
     { name: 'model-list', description: 'Lista quem escolheu um modelo diferente do padrão', contexts: [InteractionContextType.Guild] },
     {
@@ -348,12 +358,18 @@ const COMMANDS = [
       options: [{
         type: ApplicationCommandOptionType.String,
         name: 'modelo',
-        description: 'Modelo e esforço que passam a ser o padrão global',
+        description: 'Modelo que passa a ser o padrão global',
         required: true,
         ...(dynamicModels ? { autocomplete: true } : {
           choices: modelChoices.map((entry) => ({ name: choiceName(entry), value: choiceValue(entry) })),
         }),
-      }],
+      }, ...(dynamicModels ? [{
+        type: ApplicationCommandOptionType.String,
+        name: 'esforco',
+        description: 'Esforço aceito pelo modelo escolhido (vazio = padrão do modelo)',
+        required: false,
+        autocomplete: true,
+      }] : []),],
     },
   ] : []),
   {
@@ -419,6 +435,14 @@ client.once(Events.ClientReady, async (c) => {
   }, 'configuração');
 });
 
+// Valor da escolha do /model e /model-default: na lista dinâmica, "modelo" e
+// "esforco" vêm em campos separados e viram "model:effort" (ou só "model").
+function selectedChoice(interaction) {
+  const model = interaction.options.getString('modelo', true);
+  const effort = dynamicModels ? interaction.options.getString('esforco')?.trim() : null;
+  return effort && model !== DEFAULT_MODEL_CHOICE ? `${model}:${effort}` : model;
+}
+
 client.on(Events.InteractionCreate, async (interaction) => {
   if (interaction.isModalSubmit()) {
     if (interaction.customId !== PROMPT_MODAL_ID) return;
@@ -447,15 +471,27 @@ client.on(Events.InteractionCreate, async (interaction) => {
     return;
   }
   if (interaction.isAutocomplete() && (interaction.commandName === 'model' || interaction.commandName === 'model-default')) {
-    // Lista dinâmica: busca nos modelos atuais (até 25 sugestões; no /model o
+    const focused = interaction.options.getFocused(true);
+    if (focused.name === 'esforco') {
+      // Esforços do modelo já escolhido no campo "modelo"; nenhum se ele não aceita.
+      const model = availableModels.find((m) => m.id === interaction.options.getString('modelo'));
+      const query = focused.value.trim().toLocaleLowerCase('pt-BR');
+      await interaction.respond((model?.efforts ?? [])
+        .filter((effort) => effort.toLocaleLowerCase('pt-BR').includes(query))
+        .slice(0, 25)
+        .map((effort) => ({ name: effort, value: effort })));
+      return;
+    }
+    // Lista dinâmica: um item por modelo (até 25 sugestões; no /model o
     // "padrão" vem primeiro quando combina com o que foi digitado).
-    const query = interaction.options.getFocused();
     const withDefault = interaction.commandName === 'model'
-      && DEFAULT_MODEL_CHOICE.includes(query.trim().toLocaleLowerCase('pt-BR'));
-    const found = searchChoices(modelChoices, query, { featured: featuredChoices.map(choiceValue), limit: withDefault ? 24 : 25 });
+      && DEFAULT_MODEL_CHOICE.includes(focused.value.trim().toLocaleLowerCase('pt-BR'));
+    const modelEntries = availableModels.map((m) => ({ model: m.id, nome: `${m.label} · ${m.id}` }));
+    const featuredModels = [...new Set(featuredChoices.map((e) => e.model))];
+    const found = searchChoices(modelEntries, focused.value, { featured: featuredModels, limit: withDefault ? 24 : 25 });
     await interaction.respond([
       ...(withDefault ? [{ name: `${DEFAULT_MODEL_CHOICE} (usa o modelo padrão global)`, value: DEFAULT_MODEL_CHOICE }] : []),
-      ...found.map((entry) => ({ name: choiceName(entry).slice(0, 100), value: choiceValue(entry) })),
+      ...found.map((entry) => ({ name: entry.nome.slice(0, 100), value: entry.model })),
     ]);
     return;
   }
@@ -534,7 +570,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       await interaction.reply({ content: 'Sem permissão.', ...ephemeral });
       return;
     }
-    const entry = entryByValue.get(interaction.options.getString('modelo', true));
+    const entry = entryByValue.get(selectedChoice(interaction));
     if (!entry || !modelStore) {
       await interaction.reply({ content: dynamicModels ? 'Esse modelo não está na lista atual. Escolha uma das sugestões do campo.' : 'Esse modelo não está mais disponível na lista atual. Aguarde a atualização do comando e tente novamente.', ...ephemeral });
       return;
@@ -702,7 +738,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
 
   if (interaction.commandName === 'model') {
-    const choice = interaction.options.getString('modelo', true);
+    const choice = selectedChoice(interaction);
     const reset = choice === DEFAULT_MODEL_CHOICE;
     // Revalida contra a lista atual: o registro global do comando pode estar
     // defasado (até ~1 h) em relação ao MODEL_CHOICES do settings e, na lista
