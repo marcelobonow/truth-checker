@@ -61,8 +61,8 @@ Codex em `src/settings.js`. Design original em
   respostas para você, entre os de `MODEL_CHOICES`
   (`src/settings.<backend>.js`; lista vazia desliga os comandos). A escolha fica
   salva em `models.db` (SQLite, sobrevive a reinícios) e vale para os dois
-  modos; `modelo:padrão` volta ao modelo padrão global. `/model-list` lista quem
-  saiu do padrão. Só a whitelist/cargos podem usar (design em
+  modos; `modelo:padrão` volta ao modelo padrão global. `/model-list` mostra
+  todos os modelos disponíveis e `/user-model-list` lista quem saiu do padrão. Só a whitelist/cargos podem usar (design em
   [docs/model-selector.md](docs/model-selector.md)).
 - Padrão global: `/model-default modelo:<nome>` altera o modelo e esforço usados
   por quem está no padrão, nos modos web e full, em todos os servidores. Só a

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buildModels, modelsToChoices, parseListedIds, readCatalog } from '../src/model-catalog.js';
+import { buildModels, callCostRange, filterByOutputCost, formatAvailableModels, modelsToChoices, parseListedIds, quotaPrice, readCatalog } from '../src/model-catalog.js';
 import { listModels } from '../src/commandcode.js';
 
 const LIST_OUTPUT = [
@@ -26,9 +26,9 @@ const LIST_OUTPUT = [
 ].join('\r\n');
 
 const CATALOG = [
-  { id: 'deepseek/deepseek-v4.1-flash', display: { label: 'DeepSeek V4.1 Flash', group: 'Open Source' }, reasoningEfforts: ['off', 'low', 'high', 'max'] },
+  { id: 'deepseek/deepseek-v4.1-flash', display: { label: 'DeepSeek V4.1 Flash', group: 'Open Source' }, reasoningEfforts: ['off', 'low', 'high', 'max'], pricing: { inputCost: 0.15, outputCost: 0.6, cacheReadCost: 0.003 } },
   { id: 'moonshotai/Kimi-K2.6', display: { label: 'Kimi K2.6', group: 'Open Source' }, reasoningEfforts: [] },
-  { id: 'claude-haiku-4-5-20251001', aliases: ['claude-haiku-4-5'], name: 'Claude Haiku 4.5', reasoningEfforts: ['low', 'high'] },
+  { id: 'claude-haiku-4-5-20251001', aliases: ['claude-haiku-4-5'], name: 'Claude Haiku 4.5', reasoningEfforts: ['low', 'high'], pricing: { inputCost: 5, outputCost: 25 } },
 ];
 
 function tmpDir() {
@@ -42,11 +42,11 @@ test('parseListedIds: só linhas de modelo, sem cabeçalhos, ajuda e decision mo
 test('buildModels: casa id sem diferenciar caixa e por alias; sem catálogo fica sem esforço', () => {
   const ids = parseListedIds(LIST_OUTPUT);
   assert.deepEqual(buildModels(ids, CATALOG), [
-    { id: 'deepseek/deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', group: 'Open Source', efforts: ['off', 'low', 'high', 'max'] },
-    { id: 'moonshotai/kimi-k2.6', label: 'Kimi K2.6', group: 'Open Source', efforts: [] },
-    { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', group: null, efforts: ['low', 'high'] },
+    { id: 'deepseek/deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', group: 'Open Source', efforts: ['off', 'low', 'high', 'max'], inputCost: 0.15, outputCost: 0.6, cacheReadCost: 0.003 },
+    { id: 'moonshotai/kimi-k2.6', label: 'Kimi K2.6', group: 'Open Source', efforts: [], inputCost: null, outputCost: null, cacheReadCost: null },
+    { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', group: null, efforts: ['low', 'high'], inputCost: 5, outputCost: 25, cacheReadCost: null },
   ]);
-  assert.deepEqual(buildModels(['x/y'], null), [{ id: 'x/y', label: 'x/y', group: null, efforts: [] }]);
+  assert.deepEqual(buildModels(['x/y'], null), [{ id: 'x/y', label: 'x/y', group: null, efforts: [], inputCost: null, outputCost: null, cacheReadCost: null }]);
 });
 
 test('buildModels: selo do catálogo entra no label (versão free e paga com o mesmo nome)', () => {
@@ -101,4 +101,30 @@ test('listModels: roda --list-models pelo node quando o bin é .mjs e junta com 
 test('listModels: rejeita saída com poucos modelos ou erro do comando', async () => {
   await assert.rejects(listModels({ bin: 'cc', catalogDir: tmpDir() }, (f, a, o, cb) => cb(null, LIST_OUTPUT)), /trouxe 3 modelos/);
   await assert.rejects(listModels({ bin: 'cc', catalogDir: tmpDir() }, (f, a, o, cb) => cb(new Error('boom'))), /boom/);
+});
+
+test('filterByOutputCost: tira saída acima do teto, mantém sem preço; null não filtra', () => {
+  const models = buildModels(parseListedIds(LIST_OUTPUT), CATALOG);
+  assert.deepEqual(filterByOutputCost(models, 10).map((m) => m.id), ['deepseek/deepseek-v4.1-flash', 'moonshotai/kimi-k2.6']);
+  assert.equal(filterByOutputCost(models, null).length, 3);
+});
+
+test('callCostRange: 5k–10k de entrada e 500–1000 de saída; null sem preço', () => {
+  assert.deepEqual(callCostRange({ inputCost: 5, outputCost: 25 }), { min: 0.0375, max: 0.075 });
+  assert.equal(callCostRange({ inputCost: 5, outputCost: null }), null);
+});
+
+test('formatAvailableModels: agrupa por grupo e mostra esforços, preços e mensagens no saldo', () => {
+  const text = formatAvailableModels(buildModels(parseListedIds(LIST_OUTPUT), CATALOG), { budgetUsd: 1.5 });
+  assert.match(text, /seu saldo de US\$ 1,50/);
+  assert.match(text, /\*\*Open Source\*\*\n`deepseek\/deepseek-v4.1-flash` · off, low, high, max · 0,15 \/ 0,60 · ~714–1\.428 msgs\n`moonshotai\/kimi-k2.6` · \? \/ \? · \? msgs\n/);
+  assert.match(text, /\*\*Outros\*\*\n`claude-haiku-4-5` · low, high · 5,00 \/ 25,00 · ~20–40 msgs$/);
+  assert.equal(formatAvailableModels([]), 'A lista de modelos ainda não foi carregada.');
+});
+
+test('quotaPrice: entrada, saída e cache (sem cache = preço de entrada); sem preço = null', () => {
+  assert.deepEqual(quotaPrice({ inputCost: 0.15, outputCost: 0.6, cacheReadCost: 0.003 }), { input: 0.15, output: 0.6, cacheRead: 0.003 });
+  assert.deepEqual(quotaPrice({ inputCost: 5, outputCost: 25, cacheReadCost: null }), { input: 5, output: 25, cacheRead: 5 });
+  assert.equal(quotaPrice({ inputCost: null, outputCost: 1 }), null);
+  assert.equal(quotaPrice({ id: 'lista salva antes dos preços' }), null);
 });

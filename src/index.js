@@ -15,7 +15,7 @@ import { fetchUsage, formatUsage, fetchCommandCodeUsage, formatCommandCodeUsage 
 import { collectImages, analyzeImages } from './images.js';
 import { collectFiles, readFiles, rejectedNonImages } from './files.js';
 import { createModelStore, DEFAULT_MODEL_CHOICE, formatModelList, normalizeChoices, choiceValue, choiceName, searchChoices } from './models.js';
-import { modelsToChoices } from './model-catalog.js';
+import { filterByOutputCost, formatAvailableModels, modelsToChoices, quotaPrice } from './model-catalog.js';
 import { createUserPromptStore, replyPromptList, MAX_USER_PROMPT_LENGTH } from './user-prompts.js';
 import { createUserQuotaStore, estimateCostUsd, readQuotaSettings, USER_TIERS } from './user-quotas.js';
 import { createDisabledMonitor, createMonitor } from './monitor.js';
@@ -43,7 +43,7 @@ function required(name) {
 }
 
 // CLI que gera as respostas e os modelos do backend ativo
-const { backend, settings: { MODEL, EFFORT, WEB_MAX_TURNS, MODEL_CHOICES = [], MODEL_REFRESH_HOURS = 6 } } = await selectBackend(BACKEND).catch(fatal);
+const { backend, settings: { MODEL, EFFORT, WEB_MAX_TURNS, MODEL_CHOICES = [], MODEL_REFRESH_HOURS = 6, MODEL_MAX_OUTPUT_USD = null } } = await selectBackend(BACKEND).catch(fatal);
 // Modelos que os usuários podem escolher (/model). O valor da escolha (o que o
 // Discord devolve e o banco guarda) é "model" ou "model:effort", permitindo o
 // mesmo modelo em esforços diferentes.
@@ -51,13 +51,16 @@ const { backend, settings: { MODEL, EFFORT, WEB_MAX_TURNS, MODEL_CHOICES = [], M
 //   cada MODEL_REFRESH_HOURS; /model e /model-default usam autocomplete e
 //   MODEL_CHOICES vira só a lista de destaques (campo vazio).
 // - Demais backends: MODEL_CHOICES é a allowlist, em choices fixas; lista
-//   vazia desliga /model e /model-list (docs/model-selector.md).
+//   vazia desliga /model, /model-list e /user-model-list (docs/model-selector.md).
 const dynamicModels = typeof backend.listModels === 'function';
 const featuredChoices = normalizeChoices(MODEL_CHOICES);
 let modelChoices = dynamicModels ? [] : featuredChoices;
 // Lista dinâmica: um item por modelo ({ id, label, group, efforts }), usada no
 // autocomplete do campo "modelo"; o "esforco" sugere os efforts do escolhido.
 let availableModels = [];
+// Preço de todos os modelos da lista (inclusive os escondidos pelo teto de
+// saída), por id em minúsculas: desconto da cota pelo modelo usado.
+let modelPrices = new Map();
 let entryByValue = new Map(modelChoices.map((entry) => [choiceValue(entry), entry]));
 if (entryByValue.size !== modelChoices.length) {
   fatal(new Error('MODEL_CHOICES com valores repetidos (mesmo modelo e esforço)'));
@@ -67,7 +70,9 @@ if (!dynamicModels && modelChoices.length > 24) {
 }
 const modelCommandsEnabled = dynamicModels || modelChoices.length > 0;
 // Lista dinâmica: entradas do catálogo, com o `nome` dos destaques que existirem.
-function setAvailableModels(models) {
+function setAvailableModels(allModels) {
+  modelPrices = new Map(allModels.map((model) => [model.id.toLowerCase(), quotaPrice(model)]).filter(([, price]) => price));
+  const models = filterByOutputCost(allModels, MODEL_MAX_OUTPUT_USD);
   availableModels = models;
   const names = new Map(featuredChoices.filter((e) => e.nome).map((e) => [choiceValue(e), e.nome]));
   modelChoices = modelsToChoices(models).map((entry) => ({ ...entry, nome: names.get(choiceValue(entry)) ?? entry.nome }));
@@ -174,7 +179,7 @@ async function refreshModels() {
     if (!catalogFound) logger.warn('catálogo de modelos do Command Code não encontrado: modelos sem esforço ajustável');
     setAvailableModels(models);
     modelStore.setAvailable(backend.name, models);
-    logger.info(`lista de modelos atualizada: ${models.length} modelos, ${modelChoices.length} escolhas`);
+    logger.info(`lista de modelos atualizada: ${availableModels.length} de ${models.length} modelos (teto de saída: ${MODEL_MAX_OUTPUT_USD ?? 'nenhum'}), ${modelChoices.length} escolhas`);
   } catch (err) {
     logger.warn(`não consegui atualizar a lista de modelos (${err.message}); mantendo a anterior (${modelChoices.length} escolhas)`);
   }
@@ -350,7 +355,8 @@ const COMMANDS = [
         autocomplete: true,
       }] : []),],
     },
-    { name: 'model-list', description: 'Lista quem escolheu um modelo diferente do padrão', contexts: [InteractionContextType.Guild] },
+    { name: 'model-list', description: 'Mostra todos os modelos que você pode escolher no /model', contexts: [InteractionContextType.Guild] },
+    { name: 'user-model-list', description: 'Lista quem escolheu um modelo diferente do padrão', contexts: [InteractionContextType.Guild] },
     {
       name: 'model-default',
       description: 'Admin: altera o modelo padrão global em todos os servidores',
@@ -794,6 +800,20 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
 
   if (interaction.commandName === 'model-list') {
+    // Mensagens estimadas com o saldo do mês de quem pediu (admin: a cota
+    // cheia da categoria, já que não tem limite).
+    const quota = userQuotaStore.inspect(interaction.user.id);
+    const budgetUsd = isAdmin ? quota.limitUsd : Math.max(quota.limitUsd - quota.spentUsd, 0);
+    const text = dynamicModels
+      ? formatAvailableModels(availableModels, { budgetUsd })
+      : ['Modelos disponíveis:', ...modelChoices.map((entry) => `- ${choiceName(entry)}`)].join('\n');
+    const pages = splitMessage(text);
+    await interaction.reply({ content: pages[0], ...ephemeral });
+    for (const content of pages.slice(1)) await interaction.followUp({ content, ...ephemeral });
+    return;
+  }
+
+  if (interaction.commandName === 'user-model-list') {
     const rows = (modelStore?.list() ?? []).map((row) => ({ ...row, model: entryByValue.has(row.model) ? choiceName(entryByValue.get(row.model)) : row.model }));
     await interaction.reply({ content: formatModelList(rows), allowedMentions: { parse: [] }, ...ephemeral });
     return;
@@ -1183,7 +1203,9 @@ async function processBatch(items, run) {
       logger.info('resposta enviada');
     }
     const analyzedImages = items.flatMap((item) => item.images).filter((image) => 'description' in image);
-    const costUsd = [res, ...analyzedImages].reduce((sum, result) => sum + estimateCostUsd(result, quotaSettings.rates), 0);
+    // Preço do modelo usado (lista do CLI); registro sem modelo = o pedido.
+    const priceOf = (model) => modelPrices.get(String(model ?? requestedModel ?? '').toLowerCase()) ?? null;
+    const costUsd = [res, ...analyzedImages].reduce((sum, result) => sum + estimateCostUsd(result, quotaSettings.rates, priceOf), 0);
     try {
       userQuotaStore.addUsage(userId, quota.month, costUsd);
     } catch (err) {

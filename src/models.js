@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 
-// Escolha de modelo por usuário (/model e /model-list; design em
+// Escolha de modelo por usuário (/model e /user-model-list; design em
 // docs/model-selector.md). Quem tem linha em user_models saiu do modelo padrão
 // global salvo em default_models; sem linha = usa o padrão. Guardado
 // em SQLite local (models.db), que NÃO entra no RESET_ON_START: escolha de
@@ -12,7 +12,7 @@ export const DEFAULT_MODEL_CHOICE = 'padrão';
 // Entradas de MODEL_CHOICES (settings.<backend>.js): `{ model, effort?, nome? }`
 // (uma string vira `{ model }`). `effort` fixa o --effort daquela escolha
 // (esforços válidos dependem do modelo), `nome` é o rótulo no dropdown, no
-// /model-list e no log. Duas entradas podem ter o mesmo modelo com esforços
+// /user-model-list e no log. Duas entradas podem ter o mesmo modelo com esforços
 // diferentes (ex.: gpt-6-luna "low" e "sem thinking").
 export function normalizeChoices(list = []) {
   return list
@@ -126,7 +126,7 @@ export function searchChoices(entries, query, { featured = [], limit = 25 } = {}
     .slice(0, limit);
 }
 
-// Texto do /model-list: só quem escolheu modelo aparece (docs/model-selector.md).
+// Texto do /user-model-list: só quem escolheu modelo aparece (docs/model-selector.md).
 export function formatModelList(rows) {
   if (rows.length === 0) return 'Ninguém escolheu um modelo: todos usam o padrão.';
   return ['Quem saiu do modelo padrão:', ...rows.map((r) => `- <@${r.userId}> → ${r.model}`)].join('\n');

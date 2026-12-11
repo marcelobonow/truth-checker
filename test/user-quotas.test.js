@@ -77,3 +77,13 @@ test('setUsage define o uso do mês de um usuário (cadastrando se preciso) ou d
   for (const id of ['1', '2', '3']) assert.equal(store.inspect(id, december).spentUsd, 0);
   assert.equal(store.inspect('2', december).tier, 'vip');
 });
+
+test('estimateCostUsd com priceOf: preço do modelo, cache mais barato; sem preço cai nas taxas fixas', () => {
+  const priceOf = (model) => (model === 'barato' ? { input: 1, output: 2, cacheRead: 0.1 } : null);
+  const tokenUsage = [
+    { model: 'barato', inputTokens: 10_000, cacheReadInputTokens: 4_000, outputTokens: 1_000 },
+    { model: 'desconhecido', inputTokens: 1_000, outputTokens: 1_000 },
+  ];
+  // barato: 6000×1 + 4000×0,1 + 1000×2 = 8400; desconhecido: 1000×3 + 1000×15 = 18000
+  assert.ok(Math.abs(estimateCostUsd({ tokenUsage }, rates, priceOf) - 0.0264) < 1e-12);
+});

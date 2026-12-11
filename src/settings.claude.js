@@ -7,7 +7,7 @@ export const MODEL = {
 
 // Modelos que os usuários podem escolher com /model (docs/model-selector.md).
 // Entradas `{ model, effort?, nome? }` (string = só o modelo). Só o que está
-// listado aqui pode ser escolhido; lista vazia desliga /model e /model-list.
+// listado aqui pode ser escolhido; lista vazia desliga /model, /model-list e /user-model-list.
 // Máximo de 24 (o Discord aceita 25 choices e um é o "padrão").
 export const MODEL_CHOICES = [
   "sonnet",

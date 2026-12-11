@@ -30,12 +30,21 @@ export function readQuotaSettings(env) {
   };
 }
 
-export function estimateCostUsd({ costUsd, tokenUsage = [] }, rates) {
+// Custo de uma execução: costUsd do CLI quando vier; senão, tokens × preço.
+// priceOf(model) dá o preço do modelo ({ input, output, cacheRead }, US$ por
+// milhão; inputTokens já inclui os lidos do cache, cobrados a cacheRead) ou
+// null para usar as taxas fixas (rates).
+export function estimateCostUsd({ costUsd, tokenUsage = [] }, rates, priceOf = () => null) {
   if (Number.isFinite(costUsd) && costUsd >= 0) return costUsd;
   const tokens = (value) => Number.isFinite(value) && value > 0 ? value : 0;
-  const weightedTokens = tokenUsage.reduce((sum, usage) => (
-    sum + tokens(usage.inputTokens) * rates.input + tokens(usage.outputTokens) * rates.output
-  ), 0);
+  const weightedTokens = tokenUsage.reduce((sum, usage) => {
+    const input = tokens(usage.inputTokens);
+    const output = tokens(usage.outputTokens);
+    const price = priceOf(usage.model);
+    if (!price) return sum + input * rates.input + output * rates.output;
+    const cacheRead = Math.min(tokens(usage.cacheReadInputTokens), input);
+    return sum + (input - cacheRead) * price.input + cacheRead * price.cacheRead + output * price.output;
+  }, 0);
   return weightedTokens > 0 ? weightedTokens / 1_000_000 : rates.missingUsage;
 }
 

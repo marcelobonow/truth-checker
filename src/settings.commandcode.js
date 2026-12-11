@@ -13,9 +13,14 @@ export const MODEL = {
 // da lista pode ser escolhido pelo autocomplete.
 export const MODEL_REFRESH_HOURS = 6;
 
+// Esconde do /model, /model-default e /model-list os modelos cujo token de
+// saída custa mais que isto (US$ por milhão, preço do catálogo do CLI).
+// Modelos sem preço no catálogo ficam. null = mostra todos.
+export const MODEL_MAX_OUTPUT_USD = 10;
+
 // Destaques: aparecem primeiro no autocomplete com o campo vazio. Entradas
 // `{ model, effort?, nome? }` (string = só o modelo); `nome` substitui o rótulo
-// no autocomplete, no /model-list e no log. Destaque que saiu da lista do CLI
+// no autocomplete, no /user-model-list e no log. Destaque que saiu da lista do CLI
 // (ou com esforço que o modelo não aceita) é ignorado.
 export const MODEL_CHOICES = [
   { model: "meta/muse-spark-1.3-contributor", effort: "medium", nome: "Muse Spark 1.3 Contributor (medium)" },
