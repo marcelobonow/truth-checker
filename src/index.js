@@ -450,6 +450,12 @@ client.once(Events.ClientReady, async (c) => {
   }, 'configuração');
 });
 
+// Modelo com preço zero de entrada e saída na lista do CLI.
+function isFreeModel(model) {
+  const price = model ? modelPrices.get(model.toLowerCase()) : null;
+  return Boolean(price) && price.input === 0 && price.output === 0;
+}
+
 // Valor da escolha do /model e /model-default: na lista dinâmica, "modelo" e
 // "esforco" vêm em campos separados e viram "model:effort" (ou só "model").
 function selectedChoice(interaction) {
@@ -1085,17 +1091,6 @@ async function processBatch(items, run) {
 
   if (signal.aborted) return;
   const userId = last.author.id;
-  const quota = userQuotaStore.get(userId);
-  if (userId !== ADMIN_USER_ID && quota.spentUsd >= quota.limitUsd) {
-    await send(last, `Você atingiu sua cota mensal da categoria **${quota.tier}**. A cota renova no primeiro dia do próximo mês.`);
-    return;
-  }
-  if (fresh) clearContextMarkers(key);
-  if (promptChanged) {
-    store.clear(key);
-    logger.info({ canal: where, autor: displayName(last) }, 'sessão reiniciada após mudança do prompt personalizado');
-  }
-
   // Modelo do autor: a escolha salva (/model) sobrepõe o padrão global do banco.
   // Escolha fora da lista atual (ex.: troca de backend) fica salva, mas esta
   // execução usa o modelo e esforço padrão do backend ativo.
@@ -1105,6 +1100,20 @@ async function processBatch(items, run) {
   if (savedChoice && !userEntry) {
     logger.warn({ canal: where, autor: displayName(last), escolha: savedChoice }, 'escolha de modelo fora da lista atual: usando o padrão');
   }
+  // Modelo gratuito (preço zero no catálogo) não gasta cota: vale mesmo com a
+  // cota esgotada.
+  const quota = userQuotaStore.get(userId);
+  if (userId !== ADMIN_USER_ID && quota.spentUsd >= quota.limitUsd && !isFreeModel(entry?.model ?? config.model?.[mode])) {
+    const freeHint = [...modelPrices.values()].some((p) => p.input === 0 && p.output === 0) ? ' Enquanto isso, você pode escolher um modelo gratuito (`:free`) no `/model`.' : '';
+    await send(last, `Você atingiu sua cota mensal da categoria **${quota.tier}**. A cota renova no primeiro dia do próximo mês.${freeHint}`);
+    return;
+  }
+  if (fresh) clearContextMarkers(key);
+  if (promptChanged) {
+    store.clear(key);
+    logger.info({ canal: where, autor: displayName(last) }, 'sessão reiniciada após mudança do prompt personalizado');
+  }
+
   const typing = startTyping(last.channel);
   // A primeira chamada ao modelo pode ser a análise de uma imagem.
   inflight.lock(run);
