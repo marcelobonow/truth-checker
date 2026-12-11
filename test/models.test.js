@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createModelStore, formatModelList, normalizeChoices, choiceValue, choiceName, DEFAULT_MODEL_CHOICE } from '../src/models.js';
+import { createModelStore, formatModelList, normalizeChoices, choiceValue, choiceName, DEFAULT_MODEL_CHOICE, searchChoices } from '../src/models.js';
 
 function tmpFile() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'models-test-'));
@@ -129,4 +129,25 @@ test('formatModelList: uma linha por pessoa, com menção', () => {
     '- <@111> → sonnet',
     '- <@222> → deepseek/deepseek-v4.1-flash',
   ].join('\n'));
+});
+
+test('lista de modelos disponíveis persiste por backend', () => {
+  const file = tmpFile();
+  const store = createModelStore(file);
+  assert.equal(store.getAvailable('commandcode'), undefined);
+  const models = [{ id: 'a/b', label: 'A B', group: null, efforts: ['low'] }];
+  assert.equal(store.setAvailable('commandcode', models), true);
+  assert.deepEqual(createModelStore(file).getAvailable('commandcode'), models);
+});
+
+test('searchChoices: todos os termos no nome ou valor; vazio põe destaques primeiro; respeita limite', () => {
+  const entries = [
+    { model: 'deepseek/deepseek-v4.1-flash', effort: 'low', nome: 'DeepSeek V4.1 Flash (low)' },
+    { model: 'deepseek/deepseek-v4.1-flash', effort: 'high', nome: 'DeepSeek V4.1 Flash (high)' },
+    { model: 'gpt-6-luna', effort: 'high', nome: 'GPT-6 Luna (high)' },
+  ];
+  assert.deepEqual(searchChoices(entries, 'deepseek HIGH').map(choiceValue), ['deepseek/deepseek-v4.1-flash:high']);
+  assert.deepEqual(searchChoices(entries, '', { featured: ['gpt-6-luna:high', 'nao/existe'] }).map(choiceValue),
+    ['gpt-6-luna:high', 'deepseek/deepseek-v4.1-flash:low', 'deepseek/deepseek-v4.1-flash:high']);
+  assert.equal(searchChoices(entries, '', { limit: 2 }).length, 2);
 });

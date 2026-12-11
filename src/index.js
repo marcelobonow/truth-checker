@@ -14,7 +14,8 @@ import { parseDictionary } from './dicionario.js';
 import { fetchUsage, formatUsage, fetchCommandCodeUsage, formatCommandCodeUsage } from './usage.js';
 import { collectImages, analyzeImages } from './images.js';
 import { collectFiles, readFiles, rejectedNonImages } from './files.js';
-import { createModelStore, DEFAULT_MODEL_CHOICE, formatModelList, normalizeChoices, choiceValue, choiceName } from './models.js';
+import { createModelStore, DEFAULT_MODEL_CHOICE, formatModelList, normalizeChoices, choiceValue, choiceName, searchChoices } from './models.js';
+import { modelsToChoices } from './model-catalog.js';
 import { createUserPromptStore, replyPromptList, MAX_USER_PROMPT_LENGTH } from './user-prompts.js';
 import { createUserQuotaStore, estimateCostUsd, readQuotaSettings, USER_TIERS } from './user-quotas.js';
 import { createDisabledMonitor, createMonitor } from './monitor.js';
@@ -42,18 +43,31 @@ function required(name) {
 }
 
 // CLI que gera as respostas e os modelos do backend ativo
-const { backend, settings: { MODEL, EFFORT, WEB_MAX_TURNS, MODEL_CHOICES = [] } } = await selectBackend(BACKEND).catch(fatal);
-// Modelos que os usuários podem escolher (/model): allowlist do settings do
-// backend; lista vazia desliga /model e /model-list (docs/model-selector.md).
-// O valor da escolha (o que o Discord devolve e o banco guarda) é
-// "model" ou "model:effort", permitindo o mesmo modelo em esforços diferentes.
-const modelChoices = normalizeChoices(MODEL_CHOICES);
-const entryByValue = new Map(modelChoices.map((entry) => [choiceValue(entry), entry]));
+const { backend, settings: { MODEL, EFFORT, WEB_MAX_TURNS, MODEL_CHOICES = [], MODEL_REFRESH_HOURS = 6 } } = await selectBackend(BACKEND).catch(fatal);
+// Modelos que os usuários podem escolher (/model). O valor da escolha (o que o
+// Discord devolve e o banco guarda) é "model" ou "model:effort", permitindo o
+// mesmo modelo em esforços diferentes.
+// - Backend com listModels (Command Code): a lista vem do CLI ao iniciar e a
+//   cada MODEL_REFRESH_HOURS; /model e /model-default usam autocomplete e
+//   MODEL_CHOICES vira só a lista de destaques (campo vazio).
+// - Demais backends: MODEL_CHOICES é a allowlist, em choices fixas; lista
+//   vazia desliga /model e /model-list (docs/model-selector.md).
+const dynamicModels = typeof backend.listModels === 'function';
+const featuredChoices = normalizeChoices(MODEL_CHOICES);
+let modelChoices = dynamicModels ? [] : featuredChoices;
+let entryByValue = new Map(modelChoices.map((entry) => [choiceValue(entry), entry]));
 if (entryByValue.size !== modelChoices.length) {
   fatal(new Error('MODEL_CHOICES com valores repetidos (mesmo modelo e esforço)'));
 }
-if (modelChoices.length > 24) {
+if (!dynamicModels && modelChoices.length > 24) {
   fatal(new Error('MODEL_CHOICES com mais de 24 modelos: o Discord aceita 25 choices e um é o "padrão"'));
+}
+const modelCommandsEnabled = dynamicModels || modelChoices.length > 0;
+// Lista dinâmica: entradas do catálogo, com o `nome` dos destaques que existirem.
+function setAvailableModels(models) {
+  const names = new Map(featuredChoices.filter((e) => e.nome).map((e) => [choiceValue(e), e.nome]));
+  modelChoices = modelsToChoices(models).map((entry) => ({ ...entry, nome: names.get(choiceValue(entry)) ?? entry.nome }));
+  entryByValue = new Map(modelChoices.map((entry) => [choiceValue(entry), entry]));
 }
 let bin;
 try {
@@ -115,7 +129,7 @@ const store = createSessionStore(path.join(ROOT, 'sessions.json'), { onError: (m
 // Escolhas de modelo por usuário (docs/model-selector.md): SQLite local que NÃO
 // entra no RESET_ON_START — preferência, não contexto de conversa.
 let modelStore = null;
-if (modelChoices.length > 0) {
+if (modelCommandsEnabled) {
   try {
     modelStore = createModelStore(path.join(ROOT, 'models.db'), { onError: (msg) => logger.warn(msg) });
   } catch (err) {
@@ -128,17 +142,47 @@ function applyDefaultModel(entry) {
     config.effort[mode] = entry?.effort ?? null;
   }
 }
-if (modelStore) {
+// Aplica o padrão global salvo; se ele saiu da lista, troca pelo padrão
+// inicial (ou o primeiro da lista) e grava. Roda ao iniciar e a cada
+// atualização da lista dinâmica.
+function ensureDefaultModel({ exitOnError = false } = {}) {
+  if (!modelStore || modelChoices.length === 0) return;
   const savedDefault = modelStore.getDefault(backend.name);
   let entry = entryByValue.get(savedDefault);
   if (!entry) {
     // Migração inicial preserva o antigo padrão; depois, só o banco decide.
     const initialChoice = backend.name === 'commandcode' ? 'deepseek/deepseek-v4.1-flash:low' : 'sonnet';
-    entry = entryByValue.get(initialChoice) ?? modelChoices[0];
-    if (!modelStore.setDefault(backend.name, choiceValue(entry))) fatal(new Error('não consegui salvar o modelo padrão em models.db'));
+    entry = entryByValue.get(initialChoice) ?? featuredChoices.map((e) => entryByValue.get(choiceValue(e))).find(Boolean) ?? modelChoices[0];
+    if (!modelStore.setDefault(backend.name, choiceValue(entry))) {
+      const err = new Error('não consegui salvar o modelo padrão em models.db');
+      if (exitOnError) fatal(err);
+      logger.warn(err.message);
+    }
     if (savedDefault) logger.warn({ escolha: savedDefault, modelo: choiceName(entry) }, 'padrão fora da lista atual: substituído');
   }
   applyDefaultModel(entry);
+}
+// Lista dinâmica: consulta o CLI; se falhar, mantém a lista anterior (a da
+// memória ou, ao iniciar, a última salva no models.db).
+async function refreshModels() {
+  try {
+    const { models, catalogFound } = await backend.listModels({ bin });
+    if (!catalogFound) logger.warn('catálogo de modelos do Command Code não encontrado: modelos sem esforço ajustável');
+    setAvailableModels(models);
+    modelStore.setAvailable(backend.name, models);
+    logger.info(`lista de modelos atualizada: ${models.length} modelos, ${modelChoices.length} escolhas`);
+  } catch (err) {
+    logger.warn(`não consegui atualizar a lista de modelos (${err.message}); mantendo a anterior (${modelChoices.length} escolhas)`);
+  }
+  ensureDefaultModel();
+}
+if (dynamicModels && modelStore) {
+  const saved = modelStore.getAvailable(backend.name);
+  if (saved) setAvailableModels(saved);
+  await refreshModels();
+  if (MODEL_REFRESH_HOURS > 0) setInterval(refreshModels, MODEL_REFRESH_HOURS * 3_600_000).unref?.();
+} else {
+  ensureDefaultModel({ exitOnError: true });
 }
 let userPromptStore;
 try {
@@ -278,7 +322,7 @@ const COMMANDS = [
       { type: ApplicationCommandOptionType.Role, name: 'cargo', description: 'Cargo para consultar', required: false },
     ],
   },
-  ...(modelChoices.length > 0 ? [
+  ...(modelCommandsEnabled ? [
     {
       name: 'model',
       description: 'Escolhe o modelo que o bot usa com você (ou volta ao padrão)',
@@ -288,10 +332,12 @@ const COMMANDS = [
         name: 'modelo',
         description: 'Modelo da lista, ou "padrão" para voltar ao modelo configurado',
         required: true,
-        choices: [
-          { name: `${DEFAULT_MODEL_CHOICE} (usa o modelo padrão global)`, value: DEFAULT_MODEL_CHOICE },
-          ...modelChoices.map((entry) => ({ name: choiceName(entry), value: choiceValue(entry) })),
-        ],
+        ...(dynamicModels ? { autocomplete: true } : {
+          choices: [
+            { name: `${DEFAULT_MODEL_CHOICE} (usa o modelo padrão global)`, value: DEFAULT_MODEL_CHOICE },
+            ...modelChoices.map((entry) => ({ name: choiceName(entry), value: choiceValue(entry) })),
+          ],
+        }),
       }],
     },
     { name: 'model-list', description: 'Lista quem escolheu um modelo diferente do padrão', contexts: [InteractionContextType.Guild] },
@@ -304,7 +350,9 @@ const COMMANDS = [
         name: 'modelo',
         description: 'Modelo e esforço que passam a ser o padrão global',
         required: true,
-        choices: modelChoices.map((entry) => ({ name: choiceName(entry), value: choiceValue(entry) })),
+        ...(dynamicModels ? { autocomplete: true } : {
+          choices: modelChoices.map((entry) => ({ name: choiceName(entry), value: choiceValue(entry) })),
+        }),
       }],
     },
   ] : []),
@@ -398,6 +446,19 @@ client.on(Events.InteractionCreate, async (interaction) => {
           : 'Prompt personalizado removido. A próxima resposta começará uma nova sessão.');
     return;
   }
+  if (interaction.isAutocomplete() && (interaction.commandName === 'model' || interaction.commandName === 'model-default')) {
+    // Lista dinâmica: busca nos modelos atuais (até 25 sugestões; no /model o
+    // "padrão" vem primeiro quando combina com o que foi digitado).
+    const query = interaction.options.getFocused();
+    const withDefault = interaction.commandName === 'model'
+      && DEFAULT_MODEL_CHOICE.includes(query.trim().toLocaleLowerCase('pt-BR'));
+    const found = searchChoices(modelChoices, query, { featured: featuredChoices.map(choiceValue), limit: withDefault ? 24 : 25 });
+    await interaction.respond([
+      ...(withDefault ? [{ name: `${DEFAULT_MODEL_CHOICE} (usa o modelo padrão global)`, value: DEFAULT_MODEL_CHOICE }] : []),
+      ...found.map((entry) => ({ name: choiceName(entry).slice(0, 100), value: choiceValue(entry) })),
+    ]);
+    return;
+  }
   if (interaction.isAutocomplete()) {
     if (interaction.commandName !== 'sair') return;
     if (!ADMIN_USER_ID || interaction.user.id !== ADMIN_USER_ID) {
@@ -475,7 +536,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
     const entry = entryByValue.get(interaction.options.getString('modelo', true));
     if (!entry || !modelStore) {
-      await interaction.reply({ content: 'Esse modelo não está mais disponível na lista atual. Aguarde a atualização do comando e tente novamente.', ...ephemeral });
+      await interaction.reply({ content: dynamicModels ? 'Esse modelo não está na lista atual. Escolha uma das sugestões do campo.' : 'Esse modelo não está mais disponível na lista atual. Aguarde a atualização do comando e tente novamente.', ...ephemeral });
       return;
     }
     if (!modelStore.setDefault(backend.name, choiceValue(entry))) {
@@ -644,11 +705,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
     const choice = interaction.options.getString('modelo', true);
     const reset = choice === DEFAULT_MODEL_CHOICE;
     // Revalida contra a lista atual: o registro global do comando pode estar
-    // defasado (até ~1 h) em relação ao MODEL_CHOICES do settings.
+    // defasado (até ~1 h) em relação ao MODEL_CHOICES do settings e, na lista
+    // dinâmica, o usuário pode digitar algo fora das sugestões.
     const entry = entryByValue.get(choice);
     if (!reset && !entry) {
       await interaction.reply({
-        content: `O modelo \`${choice}\` não está disponível no backend atual (\`${backend.name}\`). Nenhuma alteração foi salva; sua preferência salva não foi alterada. A lista do \`/model\` está desatualizada no Discord. Aguarde a atualização do comando e tente novamente.`,
+        content: `O modelo \`${choice}\` não está disponível no backend atual (\`${backend.name}\`). Nenhuma alteração foi salva; sua preferência salva não foi alterada. ${dynamicModels ? 'Escolha uma das sugestões do campo.' : 'A lista do \`/model\` está desatualizada no Discord. Aguarde a atualização do comando e tente novamente.'}`,
         ...ephemeral,
       });
       return;

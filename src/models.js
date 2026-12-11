@@ -40,6 +40,11 @@ export function createModelStore(filePath, { onError = console.error } = {}) {
     model TEXT NOT NULL,
     updated_at INTEGER NOT NULL
   )`);
+  db.exec(`CREATE TABLE IF NOT EXISTS available_models (
+    backend TEXT PRIMARY KEY,
+    models TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`);
   db.exec(`CREATE TABLE IF NOT EXISTS default_models (
     backend TEXT PRIMARY KEY,
     model TEXT NOT NULL,
@@ -53,6 +58,10 @@ export function createModelStore(filePath, { onError = console.error } = {}) {
   const upsert = db.prepare(
     'INSERT INTO user_models (user_id, model, updated_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET model = excluded.model, updated_at = excluded.updated_at',
   );
+  const upsertAvailable = db.prepare(
+    'INSERT INTO available_models (backend, models, updated_at) VALUES (?, ?, ?) ON CONFLICT(backend) DO UPDATE SET models = excluded.models, updated_at = excluded.updated_at',
+  );
+  const selectAvailable = db.prepare('SELECT models FROM available_models WHERE backend = ?');
   const remove = db.prepare('DELETE FROM user_models WHERE user_id = ?');
   const selectOne = db.prepare('SELECT model FROM user_models WHERE user_id = ?');
   const selectAll = db.prepare('SELECT user_id, model, updated_at FROM user_models ORDER BY updated_at DESC');
@@ -75,6 +84,15 @@ export function createModelStore(filePath, { onError = console.error } = {}) {
       defaults.set(backend, model);
       return true;
     }, false),
+    // Última lista de modelos obtida do CLI (backends com lista dinâmica).
+    getAvailable: (backend) => guard(() => {
+      const row = selectAvailable.get(backend);
+      return row ? JSON.parse(row.models) : undefined;
+    }, undefined),
+    setAvailable: (backend, models, now = Date.now()) => guard(() => {
+      upsertAvailable.run(backend, JSON.stringify(models), now);
+      return true;
+    }, false),
     get: (userId) => guard(() => selectOne.get(userId)?.model, undefined),
     set: (userId, model, now = Date.now()) => guard(() => {
       upsert.run(userId, model, now);
@@ -87,6 +105,25 @@ export function createModelStore(filePath, { onError = console.error } = {}) {
     // [{ userId, model, updatedAt }] de quem mudou do padrão, mais recente primeiro.
     list: () => guard(() => selectAll.all().map((row) => ({ userId: row.user_id, model: row.model, updatedAt: row.updated_at })), []),
   };
+}
+
+// Sugestões do autocomplete do /model e /model-default: entradas cujo nome ou
+// valor contém todos os termos digitados. Campo vazio mostra primeiro os
+// destaques (valores de MODEL_CHOICES), depois o resto na ordem da lista.
+export function searchChoices(entries, query, { featured = [], limit = 25 } = {}) {
+  const terms = query.trim().toLocaleLowerCase('pt-BR').split(/\s+/).filter(Boolean);
+  if (terms.length === 0) {
+    const byValue = new Map(entries.map((e) => [choiceValue(e), e]));
+    const first = featured.map((value) => byValue.get(value)).filter(Boolean);
+    const rest = entries.filter((e) => !first.includes(e));
+    return [...new Set(first), ...rest].slice(0, limit);
+  }
+  return entries
+    .filter((entry) => {
+      const text = `${choiceName(entry)} ${choiceValue(entry)}`.toLocaleLowerCase('pt-BR');
+      return terms.every((term) => text.includes(term));
+    })
+    .slice(0, limit);
 }
 
 // Texto do /model-list: só quem escolheu modelo aparece (docs/model-selector.md).

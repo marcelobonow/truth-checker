@@ -1,6 +1,8 @@
 import { prependRuntimeInfo } from './runtime-prompt.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { buildModels, defaultCatalogDir, parseListedIds, readCatalog } from './model-catalog.js';
 import { runCli } from './runner.js';
 import { systemPrompt } from './prompts.js';
 
@@ -146,6 +148,23 @@ export function resolveBin(env = process.env) {
     if (/\.m?js$/i.test(real)) return real;
   }
   throw new Error('command-code não encontrado no PATH; instale com `npm i -g command-code` ou informe COMMANDCODE_BIN no .env (caminho do dist/index.mjs)');
+}
+
+const MIN_LISTED_MODELS = 10;
+
+// Modelos disponíveis agora: ids de `--list-models` e esforços do catálogo em
+// cache que o próprio comando atualiza (model-catalog.js). Rejeita se o
+// comando falhar ou a saída vier sem modelos suficientes (formato mudou).
+export async function listModels({ bin, catalogDir = defaultCatalogDir(), timeoutMs = 60_000 }, execImpl = execFile) {
+  const args = ['--list-models', '--no-auto-update'];
+  const [file, fileArgs] = /\.m?js$/i.test(bin) ? [process.execPath, [bin, ...args]] : [bin, args];
+  const stdout = await new Promise((resolve, reject) => {
+    execImpl(file, fileArgs, { timeout: timeoutMs, windowsHide: true, maxBuffer: 10 * 1024 * 1024 }, (err, out) => (err ? reject(err) : resolve(String(out))));
+  });
+  const ids = parseListedIds(stdout);
+  if (ids.length < MIN_LISTED_MODELS) throw new Error(`--list-models trouxe ${ids.length} modelos; saída inesperada: ${stdout.slice(0, 300)}`);
+  const catalog = readCatalog(catalogDir);
+  return { models: buildModels(ids, catalog), catalogFound: catalog !== null };
 }
 
 export function run({ prompt, args, cwd, bin, timeoutMs = 600_000, onEvent, signal }, spawnImpl) {

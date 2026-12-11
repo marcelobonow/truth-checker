@@ -7,12 +7,16 @@ export const MODEL = {
   vision: null, // descrição de imagens (IMAGES em settings.js); null = mesmo do web
 };
 
-// Modelos que os usuários podem escolher com /model (docs/model-selector.md).
-// Entradas `{ model, effort?, nome? }` (string = só o modelo): `effort` fixa o
-// --effort daquela escolha (null = sem --effort, "sem thinking"), `nome` é o
-// rótulo no dropdown, no /model-list e no log. Só o que está listado aqui pode
-// ser escolhido; lista vazia desliga /model e /model-list. Máximo de 24 (o
-// Discord aceita 25 choices e um é o "padrão").
+// A lista do /model e do /model-default vem do `command-code --list-models`
+// (ao iniciar o bot e a cada MODEL_REFRESH_HOURS horas; 0 = só ao iniciar),
+// com os esforços aceitos por modelo lidos do catálogo do CLI. Qualquer modelo
+// da lista pode ser escolhido pelo autocomplete.
+export const MODEL_REFRESH_HOURS = 6;
+
+// Destaques: aparecem primeiro no autocomplete com o campo vazio. Entradas
+// `{ model, effort?, nome? }` (string = só o modelo); `nome` substitui o rótulo
+// no autocomplete, no /model-list e no log. Destaque que saiu da lista do CLI
+// (ou com esforço que o modelo não aceita) é ignorado.
 export const MODEL_CHOICES = [
   { model: "meta/muse-spark-1.3-contributor", effort: "medium", nome: "Muse Spark 1.3 Contributor (medium)" },
   { model: "meta/muse-spark-1.3-contributor", effort: "high", nome: "Muse Spark 1.3 Contributor (high)" },

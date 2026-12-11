@@ -26,7 +26,8 @@ test('selectBackend: nome inválido lista os válidos', async () => {
 test('todos os settings de backend exportam a mesma forma', async () => {
   for (const name of ['claude', 'commandcode', 'codex']) {
     const { settings } = await selectBackend(name);
-    assert.deepEqual(Object.keys(settings).sort(), ['EFFORT', 'MODEL', 'MODEL_CHOICES', 'WEB_MAX_TURNS']);
+    // MODEL_REFRESH_HOURS só existe em backends com lista dinâmica (listModels).
+    assert.deepEqual(Object.keys(settings).filter((key) => key !== 'MODEL_REFRESH_HOURS').sort(), ['EFFORT', 'MODEL', 'MODEL_CHOICES', 'WEB_MAX_TURNS']);
     assert.deepEqual(Object.keys(settings.MODEL), ['vision']);
     assert.deepEqual(Object.keys(settings.EFFORT).sort(), ['full', 'vision', 'web']);
     assert.ok(Array.isArray(settings.MODEL_CHOICES) && settings.MODEL_CHOICES.length > 0);
