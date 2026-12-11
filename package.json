@@ -7,6 +7,7 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env src/index.js",
     "map-logs": "node server/map_logs.js",
+    "deploy": "node --env-file-if-exists=.env scripts/deploy-remote.js",
     "test": "node --test \"test/*.test.js\""
   },
   "engines": {
