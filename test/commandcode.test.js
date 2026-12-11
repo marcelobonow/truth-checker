@@ -133,9 +133,9 @@ test('isSessionMissing reconhece a mensagem do CLI no stderr ou na mensagem do e
   assert.equal(cc.isSessionMissing(new Error('command-code excedeu o tempo limite')), false);
 });
 
-test('webDir é a pasta vazia commandcode/web; supportsUsage é false', () => {
+test('webDir é a pasta vazia commandcode/web; supportsUsage é true (uso do plano pela API do CLI)', () => {
   assert.equal(cc.webDir('C:/bot'), path.join('C:/bot', 'commandcode', 'web'));
-  assert.equal(cc.supportsUsage, false);
+  assert.equal(cc.supportsUsage, true);
   assert.equal(cc.name, 'commandcode');
 });
 
