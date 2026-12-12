@@ -1,7 +1,7 @@
 import './environment.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ActionRowBuilder, ApplicationCommandOptionType, ButtonBuilder, ButtonStyle, Client, Events, GatewayIntentBits, InteractionContextType, Partials, LabelBuilder, MessageFlags, ModalBuilder, Status, TextInputBuilder, TextInputStyle } from 'discord.js';
+import { ApplicationCommandOptionType, CheckboxBuilder, Client, Events, GatewayIntentBits, InteractionContextType, Partials, LabelBuilder, MessageFlags, ModalBuilder, Status, TextInputBuilder, TextInputStyle } from 'discord.js';
 import { createSessionStore } from './sessions.js';
 import { createQueue } from './queue.js';
 import { createBatcher } from './batcher.js';
@@ -32,7 +32,8 @@ const env = process.env;
 const ADMIN_USER_ID = env.ADMIN_USER_ID?.trim() || null;
 const PROMPT_MODAL_ID = 'user-prompt-editor';
 const PROMPT_INPUT_ID = 'prompt-text';
-const SETTINGS_WAIT_BUTTON_ID = 'settings:wait-messages';
+const SETTINGS_MODAL_ID = 'user-settings';
+const SETTINGS_WAIT_INPUT_ID = 'wait-messages';
 // Intervalo mínimo entre dois avisos de DM para o mesmo usuário free.
 const DM_FREE_COOLDOWN_MS = 10 * 60_000;
 const DM_FREE_MESSAGE = 'A conversa no privado é exclusiva para usuários **VIP** e **Premium**. Para liberar, adquira um plano ou fale com **tuctuctuc.** no Discord.';
@@ -498,22 +499,16 @@ function canUse(interaction) {
     : canUseDm(interaction.user.id);
 }
 
-// Tela do /settings: estado atual e um botão por opção.
-function settingsMessage(userId) {
+// Modal do /settings: uma opção por campo, já com o valor atual.
+function settingsModal(userId) {
   const { waitMessages } = userSettingsStore.get(userId);
-  const seconds = config.batchDelayMs / 1000;
-  const content = [
-    '**Suas configurações**',
-    `Esperar mais mensagens antes de responder: **${waitMessages ? 'ligado' : 'desligado'}**`,
-    waitMessages
-      ? `O bot espera ${seconds}s sem mensagens novas suas (mais, enquanto você digita) e responde todas de uma vez.`
-      : 'O bot começa a responder assim que cada mensagem chega.',
-  ].join('\n');
-  const button = new ButtonBuilder()
-    .setCustomId(SETTINGS_WAIT_BUTTON_ID)
-    .setLabel(waitMessages ? 'Desligar a espera' : 'Ligar a espera')
-    .setStyle(waitMessages ? ButtonStyle.Secondary : ButtonStyle.Primary);
-  return { content, components: [new ActionRowBuilder().addComponents(button)] };
+  return new ModalBuilder()
+    .setCustomId(SETTINGS_MODAL_ID)
+    .setTitle('Suas configurações')
+    .addLabelComponents(new LabelBuilder()
+      .setLabel('Esperar mais mensagens antes de responder')
+      .setDescription(`Marcado: espera ${config.batchDelayMs / 1000}s sem mensagens novas suas e responde todas juntas.`)
+      .setCheckboxComponent(new CheckboxBuilder().setCustomId(SETTINGS_WAIT_INPUT_ID).setDefault(waitMessages)));
 }
 
 // Prazo do lote do autor: o padrão, ou 0 (fecha já) se desligou a espera.
@@ -540,19 +535,19 @@ function selectedChoice(interaction) {
 }
 
 client.on(Events.InteractionCreate, async (interaction) => {
-  if (interaction.isButton()) {
-    if (interaction.customId !== SETTINGS_WAIT_BUTTON_ID) return;
+  if (interaction.isModalSubmit() && interaction.customId === SETTINGS_MODAL_ID) {
+    const ephemeral = { flags: MessageFlags.Ephemeral };
     if (!canUse(interaction)) {
-      await interaction.reply({ content: interaction.guildId ? 'Sem permissão.' : DM_FREE_MESSAGE, flags: MessageFlags.Ephemeral });
+      await interaction.reply({ content: interaction.guildId ? 'Sem permissão.' : DM_FREE_MESSAGE, ...ephemeral });
       return;
     }
-    const userId = interaction.user.id;
-    if (!userSettingsStore.setWaitMessages(userId, !userSettingsStore.get(userId).waitMessages)) {
-      await interaction.reply({ content: '⚠️ Não consegui salvar a configuração.', flags: MessageFlags.Ephemeral });
+    const waitMessages = interaction.fields.getCheckbox(SETTINGS_WAIT_INPUT_ID);
+    if (!userSettingsStore.setWaitMessages(interaction.user.id, waitMessages)) {
+      await interaction.reply({ content: '⚠️ Não consegui salvar as configurações.', ...ephemeral });
       return;
     }
-    logger.info({ autor: interaction.user.displayName, esperar: userSettingsStore.get(userId).waitMessages }, 'configuração alterada: esperar mensagens');
-    await interaction.update(settingsMessage(userId));
+    logger.info({ autor: interaction.user.displayName, esperar: waitMessages }, 'configurações salvas');
+    await interaction.reply({ content: `Configurações salvas. Esperar mais mensagens antes de responder: **${waitMessages ? 'ligado' : 'desligado'}**.`, ...ephemeral });
     return;
   }
   if (interaction.isModalSubmit()) {
@@ -936,7 +931,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
 
   if (interaction.commandName === 'settings') {
-    await interaction.reply({ ...settingsMessage(interaction.user.id), ...ephemeral });
+    await interaction.showModal(settingsModal(interaction.user.id));
     return;
   }
 
