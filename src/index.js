@@ -1,7 +1,7 @@
 import './environment.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ApplicationCommandOptionType, Client, Events, GatewayIntentBits, InteractionContextType, LabelBuilder, MessageFlags, ModalBuilder, Status, TextInputBuilder, TextInputStyle } from 'discord.js';
+import { ApplicationCommandOptionType, Client, Events, GatewayIntentBits, InteractionContextType, Partials, LabelBuilder, MessageFlags, ModalBuilder, Status, TextInputBuilder, TextInputStyle } from 'discord.js';
 import { createSessionStore } from './sessions.js';
 import { createQueue } from './queue.js';
 import { createBatcher } from './batcher.js';
@@ -28,6 +28,9 @@ const env = process.env;
 const ADMIN_USER_ID = env.ADMIN_USER_ID?.trim() || null;
 const PROMPT_MODAL_ID = 'user-prompt-editor';
 const PROMPT_INPUT_ID = 'prompt-text';
+// Intervalo mínimo entre dois avisos de DM para o mesmo usuário free.
+const DM_FREE_COOLDOWN_MS = 10 * 60_000;
+const DM_FREE_MESSAGE = 'A conversa no privado é exclusiva para usuários **VIP** e **Premium**. Para liberar, adquira um plano ou fale com **tuctuctuc.** no Discord.';
 
 const list = (value) => (value ?? '').split(',').map((s) => s.trim()).filter(Boolean);
 function fatal(err) {
@@ -230,7 +233,7 @@ const batcher = createBatcher({
     Promise.all(items.map((item) => item.ready))
       .then(() => {
         const last = items.at(-1).message;
-        logger.info({ canal: `${last.guild.name} #${last.channel.name}`, autor: displayName(last), naFila: queue.size() }, 'lote pronto: entrando na fila de respostas');
+        logger.info({ canal: whereOf(last), autor: displayName(last), naFila: queue.size() }, 'lote pronto: entrando na fila de respostas');
         return queue.add(() => processBatch(items, run));
       })
       .catch((err) => logger.error({ err }, 'erro ao preparar anexos do lote'))
@@ -240,7 +243,9 @@ const batcher = createBatcher({
 });
 
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMessageTyping],
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMessageTyping, GatewayIntentBits.DirectMessages, GatewayIntentBits.DirectMessageTyping],
+  // Canais de DM chegam parciais: sem isto o discord.js descarta as mensagens privadas.
+  partials: [Partials.Channel],
 });
 
 let monitor;
@@ -302,9 +307,12 @@ client.on('shardResume', (shardId) => {
   refreshConnectionEpisode();
 });
 
+// Comandos que também funcionam na conversa privada com o bot.
+const GUILD_AND_DM = [InteractionContextType.Guild, InteractionContextType.BotDM];
+
 // Registro global: mudanças podem levar até ~1h para aparecer no autocomplete.
 const COMMANDS = [
-  { name: 'tuc-help', description: 'Lista todos os comandos do bot', contexts: [InteractionContextType.Guild] },
+  { name: 'tuc-help', description: 'Lista todos os comandos do bot', contexts: GUILD_AND_DM },
   { name: 'servidores', description: 'Admin: mostra os servidores em que o bot está', contexts: [InteractionContextType.Guild] },
   {
     name: 'sair',
@@ -318,9 +326,9 @@ const COMMANDS = [
       autocomplete: true,
     }],
   },
-  { name: 'reset', description: 'Reinicia a sessão do bot neste servidor', contexts: [InteractionContextType.Guild] },
+  { name: 'reset', description: 'Reinicia a sessão do bot neste servidor (ou da conversa privada)', contexts: GUILD_AND_DM },
   { name: 'status', description: 'Admin: mostra o uso do plano, a sessão e a fila de gerações', contexts: [InteractionContextType.Guild] },
-  { name: 'quota', description: 'Mostra sua categoria, o uso no mês e o saldo da sua cota', contexts: [InteractionContextType.Guild] },
+  { name: 'quota', description: 'Mostra sua categoria, o uso no mês e o saldo da sua cota', contexts: GUILD_AND_DM },
   { name: 'metrics', description: 'Mostra desconexões e uso de tokens da última semana', contexts: [InteractionContextType.Guild] },
   {
     name: 'id',
@@ -335,7 +343,7 @@ const COMMANDS = [
     {
       name: 'model',
       description: 'Escolhe o modelo que o bot usa com você (ou volta ao padrão)',
-      contexts: [InteractionContextType.Guild],
+      contexts: GUILD_AND_DM,
       options: [{
         type: ApplicationCommandOptionType.String,
         name: 'modelo',
@@ -355,7 +363,7 @@ const COMMANDS = [
         autocomplete: true,
       }] : []),],
     },
-    { name: 'model-list', description: 'Mostra todos os modelos que você pode escolher no /model', contexts: [InteractionContextType.Guild] },
+    { name: 'model-list', description: 'Mostra todos os modelos que você pode escolher no /model', contexts: GUILD_AND_DM },
     { name: 'user-model-list', description: 'Lista quem escolheu um modelo diferente do padrão', contexts: [InteractionContextType.Guild] },
     {
       name: 'model-default',
@@ -381,7 +389,7 @@ const COMMANDS = [
   {
     name: 'prompt',
     description: 'Abre o editor do seu prompt personalizado',
-    contexts: [InteractionContextType.Guild],
+    contexts: GUILD_AND_DM,
   },
   { name: 'prompt-list', description: 'Mostra os prompts personalizados completos', contexts: [InteractionContextType.Guild] },
   {
@@ -456,6 +464,17 @@ function isFreeModel(model) {
   return Boolean(price) && price.input === 0 && price.output === 0;
 }
 
+// Pode conversar com o bot no privado: admin ou categoria paga (VIP/Premium).
+function canUseDm(userId) {
+  return userId === ADMIN_USER_ID || userQuotaStore.inspect(userId).tier !== 'free';
+}
+// Permissão de uso: no servidor, whitelist (id ou cargo); no privado, categoria paga.
+function canUse(interaction) {
+  return interaction.guildId
+    ? isTarget({ authorId: interaction.user.id, roleIds: roleIds(interaction.member) }, config)
+    : canUseDm(interaction.user.id);
+}
+
 // Valor da escolha do /model e /model-default: na lista dinâmica, "modelo" e
 // "esforco" vêm em campos separados e viram "model:effort" (ou só "model").
 function selectedChoice(interaction) {
@@ -468,8 +487,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
   if (interaction.isModalSubmit()) {
     if (interaction.customId !== PROMPT_MODAL_ID) return;
     const ephemeral = { flags: MessageFlags.Ephemeral };
-    if (!isTarget({ authorId: interaction.user.id, roleIds: roleIds(interaction.member) }, config)) {
-      await interaction.reply({ content: 'Sem permissão.', ...ephemeral });
+    if (!canUse(interaction)) {
+      await interaction.reply({ content: interaction.guildId ? 'Sem permissão.' : DM_FREE_MESSAGE, ...ephemeral });
       return;
     }
     const prompt = interaction.fields.getTextInputValue(PROMPT_INPUT_ID);
@@ -534,7 +553,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
   const ephemeral = { flags: MessageFlags.Ephemeral };
   if (interaction.commandName === 'tuc-help') {
-    const lines = COMMANDS.map(({ name, description }) => `\`/${name}\` · ${description}`);
+    const lines = COMMANDS.filter((cmd) => interaction.guildId || cmd.contexts.includes(InteractionContextType.BotDM)).map(({ name, description }) => `\`/${name}\` · ${description}`);
     const pages = splitMessage(lines.join('\n'));
     await interaction.reply({ content: pages[0], ...ephemeral });
     for (const content of pages.slice(1)) await interaction.followUp({ content, ...ephemeral });
@@ -674,9 +693,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
   const where = `${interaction.guild?.name ?? 'DM'} #${interaction.channel?.name ?? ''}`;
   const who = interaction.member?.displayName ?? interaction.user.displayName;
-  if (interaction.commandName !== 'status' && !isTarget({ authorId: interaction.user.id, roleIds: roleIds(interaction.member) }, config)) {
-    logger.info({ canal: where, autor: who }, `/${interaction.commandName} recusado: fora da whitelist`);
-    await interaction.reply({ content: 'Sem permissão.', ...ephemeral });
+  if (interaction.commandName !== 'status' && !canUse(interaction)) {
+    logger.info({ canal: where, autor: who }, `/${interaction.commandName} recusado: ${interaction.guildId ? 'fora da whitelist' : 'usuário free no privado'}`);
+    await interaction.reply({ content: interaction.guildId ? 'Sem permissão.' : DM_FREE_MESSAGE, ...ephemeral });
     return;
   }
   if (interaction.commandName === 'id') {
@@ -693,7 +712,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     return;
   }
   const mode = resolveMode({ guildId: interaction.guildId, authorId: interaction.user.id }, config);
-  const key = sessionKey({ guildId: interaction.guildId, isTarget: true, mode });
+  const key = sessionKey({ guildId: interaction.guildId, isTarget: true, mode, userId: interaction.user.id });
   logger.info({ canal: where, autor: who }, `/${interaction.commandName}`);
 
   if (interaction.commandName === 'status') {
@@ -858,11 +877,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
 client.on(Events.TypingStart, (typing) => {
   if (typing.user.bot) return;
   if (batcher.touch(`${typing.channel.id}:${typing.user.id}`, config.typingDelayMs)) {
-    logger.info({ canal: `#${typing.channel.name}`, autor: typing.member?.displayName ?? typing.user.displayName }, `digitando: lote espera mais ${config.typingDelayMs / 1000}s`);
+    logger.info({ canal: typing.channel.name ? `#${typing.channel.name}` : 'DM', autor: typing.member?.displayName ?? typing.user.displayName }, `digitando: lote espera mais ${config.typingDelayMs / 1000}s`);
   }
 });
 
 client.on(Events.MessageCreate, async (message) => {
+  if (!message.guildId) {
+    await handleDirectMessage(message);
+    return;
+  }
   // menção real ou "@Nome" colado como texto (username, nome global, apelido
   // do servidor ou alias configurado)
   const mentionsBot = message.mentions.users.has(client.user.id)
@@ -941,6 +964,48 @@ client.on(Events.MessageCreate, async (message) => {
   const size = batcher.add(key, item);
   logger.info(`esperando ${config.batchDelayMs / 1000}s sem novas mensagens para fechar o lote (${size} na espera)`);
 });
+
+// Conversa privada: admin, VIP e Premium são atendidos como se tivessem
+// mencionado o bot; free recebe o aviso para adquirir um plano.
+const dmFreeWarnedAt = new Map();
+async function handleDirectMessage(message) {
+  if (message.author.bot) return;
+  const who = displayName(message);
+  const userId = message.author.id;
+  if (!canUseDm(userId)) {
+    const now = Date.now();
+    const lastWarning = dmFreeWarnedAt.get(userId);
+    if (lastWarning != null && now - lastWarning < DM_FREE_COOLDOWN_MS) {
+      logger.info({ canal: 'DM', autor: who }, 'DM recusada: usuário free (aviso já enviado)');
+      return;
+    }
+    dmFreeWarnedAt.set(userId, now);
+    logger.info({ canal: 'DM', autor: who }, 'DM recusada: usuário free');
+    await message.reply(DM_FREE_MESSAGE).catch((err) => logger.warn(`aviso de DM falhou: ${err.message}`));
+    return;
+  }
+  const item = { message, target: true, dm: true, content: message.cleanContent ?? '', replyToBot: false, mentionsBot: true, quoted: null, mentions: [], images: [], files: [] };
+  logger.info({ canal: 'DM', autor: who, reply: Boolean(message.reference) }, 'mensagem privada recebida');
+  const mayHaveAttachment = (config.images.max > 0 || config.files.max > 0) && (message.attachments.size > 0 || Boolean(message.reference));
+  if (!hasText(message.content) && !mayHaveAttachment) {
+    logger.info(`ignorada: sem texto (${message.attachments.size} anexo(s), ${message.embeds.length} embed(s))`);
+    return;
+  }
+  item.ready = resolveReference(message, item)
+    .then(async (reference) => {
+      item.reference = reference;
+      await attachFiles(item, reference, { where: 'DM', who });
+    })
+    .catch((err) => logger.warn({ canal: 'DM', autor: who }, `leitura de anexos falhou (${err.message}); seguindo sem eles`));
+  const key = `${message.channelId}:${userId}`;
+  const cancelled = inflight.cancel(key);
+  if (cancelled) {
+    logger.info({ canal: 'DM', autor: who }, `geração cancelada: autor mandou mensagem nova (${cancelled.length} mensagens voltam ao lote)`);
+    for (const old of cancelled) batcher.add(key, old);
+  }
+  const size = batcher.add(key, item);
+  logger.info(`esperando ${config.batchDelayMs / 1000}s sem novas mensagens para fechar o lote (${size} na espera)`);
+}
 
 // Mensagem citada vira item.quoted (do bot ou de outra pessoa; replyToBot diz
 // qual) e é devolvida (ou null), para a análise de imagens dela.
@@ -1049,10 +1114,10 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 async function processBatch(items, run) {
   const { signal } = run;
   if (signal.aborted) return; // cancelado enquanto esperava na fila
-  const { message: last, target } = items.at(-1);
+  const { message: last, target, dm = false } = items.at(-1);
   const mode = resolveMode({ guildId: last.guildId, authorId: last.author.id }, config);
-  const key = sessionKey({ guildId: last.guildId, isTarget: target, mode });
-  const where = `${last.guild.name} #${last.channel.name}`;
+  const key = sessionKey({ guildId: last.guildId, isTarget: target, mode, userId: last.author.id });
+  const where = whereOf(last);
   const { prompt: userPrompt, updatedAt: promptUpdatedAt } = userPromptStore.getState(last.author.id);
   const promptChanged = store.get(key) && promptUpdatedAt != null && promptUpdatedAt >= store.startedAt(key);
   // só a whitelist pode fazer o bot marcar/responder outra pessoa
@@ -1067,7 +1132,8 @@ async function processBatch(items, run) {
   const forced = items.some((i) => i.replyToBot || i.mentionsBot);
   // No modo estrito, menção/reply só permite que a mensagem chegue ao modelo;
   // a própria mensagem ainda decide se há algo que mereça resposta.
-  const forceReply = forced && !config.mentionsAndRepliesOnly;
+  // Na conversa privada, toda mensagem é dirigida ao bot.
+  const forceReply = dm || (forced && !config.mentionsAndRepliesOnly);
   // Fora do modo estrito, sem menção nem reply ao bot, o juiz local (CPU, sem
   // modelo) decide antes se vale gerar; recebe o contexto completo, não só o
   // novo. No modo estrito, a mensagem já foi filtrada na chegada.
@@ -1153,8 +1219,8 @@ async function processBatch(items, run) {
     }
     const sessionBefore = store.get(key);
     const prompt = buildUserMessage({
-      guildName: last.guild.name,
-      channelName: last.channel.name,
+      guildName: dm ? 'conversa privada (DM)' : last.guild.name,
+      channelName: dm ? 'privado' : last.channel.name,
       authorName: displayName(last),
       items, context, mentions,
       indexed: target,
@@ -1330,6 +1396,7 @@ async function send(message, text) {
 }
 
 const uniqueBy = (list, keyOf) => [...new Map(list.map((x) => [keyOf(x), x])).values()];
+const whereOf = (message) => (message.guild ? `${message.guild.name} #${message.channel.name}` : 'DM');
 const displayName = (message) => message.member?.displayName ?? message.author.displayName;
 // Cargos do membro: GuildMember (cache de roles) ou, em interações sem cache, lista de ids.
 const roleIds = (member) => (Array.isArray(member?.roles) ? member.roles : [...(member?.roles?.cache?.keys() ?? [])]);

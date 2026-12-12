@@ -78,7 +78,9 @@ const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // Sessão por servidor e modo: '<guild>' (full) e '<guild>:web' para whitelist
 // e cargos; '<guild>:public' para quem só menciona o bot (MENTION_ANYONE).
-export function sessionKey({ guildId, isTarget, mode }) {
+// Conversa privada (sem guildId): uma sessão por usuário, 'dm:<userId>'.
+export function sessionKey({ guildId, isTarget, mode, userId }) {
+  if (!guildId) return `dm:${userId}`;
   if (!isTarget) return `${guildId}:public`;
   return mode === 'full' ? guildId : `${guildId}:web`;
 }

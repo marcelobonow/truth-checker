@@ -69,6 +69,7 @@ test('sessionKey: guild (full) ou guild:web para whitelist/cargo, guild:public p
   assert.equal(sessionKey({ guildId: 'g', isTarget: true, mode: 'full' }), 'g');
   assert.equal(sessionKey({ guildId: 'g', isTarget: true, mode: 'web' }), 'g:web');
   assert.equal(sessionKey({ guildId: 'g', isTarget: false, mode: 'web' }), 'g:public');
+  assert.equal(sessionKey({ guildId: null, isTarget: true, mode: 'web', userId: 'u' }), 'dm:u');
 });
 
 test('buildUserMessage: uma mensagem, julgamento', () => {
