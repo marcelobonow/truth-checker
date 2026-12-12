@@ -18,7 +18,10 @@ export const supportsUsage = true; // uso do plano consultado pela API autentica
 const ROOT = path.resolve(import.meta.dirname, '..');
 const MOD = path.join(ROOT, 'commandcode', 'mod.ts');
 // O modelo carrega ferramentas sob demanda via `search_tools`: precisa estar liberada.
-const WEB_TOOLS = 'web_search,web_fetch,search_tools';
+// As mcp__discord__* vêm do servidor MCP do bot (src/mcp-server.js) e só existem
+// quando ele está no ar; o .mcp.json da pasta web (writeMcpConfig) aponta para ele.
+const DISCORD_TOOLS = ['list_servers', 'list_channels', 'history_list', 'history_read'].map((t) => `mcp__discord__${t}`);
+const WEB_TOOLS = ['web_search', 'web_fetch', 'search_tools', ...DISCORD_TOOLS].join(',');
 
 // cwd do modo web: pasta vazia (o CLI põe git status/commits do cwd
 // no system prompt e leria um AGENTS.md da raiz do bot).
@@ -115,6 +118,10 @@ const TOOL_ACTIVITY = {
   edit_file: (i) => `editando arquivo: ${i.file_path}`,
   write_file: (i) => `editando arquivo: ${i.file_path}`,
   search_tools: () => null, // interno: carga de ferramentas sob demanda
+  mcp__discord__list_servers: () => 'listando servidores do Discord',
+  mcp__discord__list_channels: () => 'listando canais do Discord',
+  mcp__discord__history_list: (i) => `lendo mensagens antigas: "${i.query ?? ''}"`,
+  mcp__discord__history_read: () => 'lendo mensagens antigas',
 };
 
 export function describeEvent({ type, event }) {
@@ -165,6 +172,18 @@ export async function listModels({ bin, catalogDir = defaultCatalogDir(), timeou
   if (ids.length < MIN_LISTED_MODELS) throw new Error(`--list-models trouxe ${ids.length} modelos; saída inesperada: ${stdout.slice(0, 300)}`);
   const catalog = readCatalog(catalogDir);
   return { models: buildModels(ids, catalog), catalogFound: catalog !== null };
+}
+
+// Aponta o modo web para o servidor MCP do bot (`url`), ou remove o arquivo
+// quando não há servidor (`url` null) para não sobrar um endereço antigo.
+export function writeMcpConfig(dir, url) {
+  const file = path.join(dir, '.mcp.json');
+  if (url == null) {
+    fs.rmSync(file, { force: true });
+    return;
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify({ mcpServers: { discord: { type: 'http', url } } }, null, 2)}\n`, 'utf8');
 }
 
 export function run({ prompt, args, cwd, bin, timeoutMs = 600_000, onEvent, signal }, spawnImpl) {

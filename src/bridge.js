@@ -2,6 +2,7 @@ import * as claude from './claude.js';
 import { NO_REPLY } from './prompts.js';
 import { formatImage } from './images.js';
 import { formatFile } from './files.js';
+import { rewriteLinks } from './links.js';
 
 // Regras de roteamento (ver docs/superpowers/specs, §2 e §3).
 
@@ -145,13 +146,13 @@ export function buildUserMessage({ guildName, channelName, authorName, items, co
   }
   if (userPrompt) header += `\npreferência personalizada do autor (configurada via /prompt): ${JSON.stringify(userPrompt)}`;
   // o que é do autor: anexos e descrições das imagens entram antes do texto
-  const own = items.map((item) => [...(item.files ?? []).map(formatFile), ...(item.images ?? []).map(formatImage), item.content].filter(Boolean).join(' '));
+  const own = items.map((item) => [...(item.files ?? []).map(formatFile), ...(item.images ?? []).map(formatImage), rewriteLinks(item.content)].filter(Boolean).join(' '));
   // citação: do próprio bot (pode ser antiga ou de outra sessão) ou de outra pessoa
   const quoteOf = (item) => {
     if (!item.quoted) return '';
-    if (item.replyToBot) return `(em resposta à sua mensagem: "${item.quoted.content}") `;
+    if (item.replyToBot) return `(em resposta à sua mensagem: "${rewriteLinks(item.quoted.content)}") `;
     const who = emphasizeQuote ? `${item.quoted.author}, não a você` : item.quoted.author;
-    return `(em resposta a ${who}: "${item.quoted.content}") `;
+    return `(em resposta a ${who}: "${rewriteLinks(item.quoted.content)}") `;
   };
   const lines = items.map((item, i) => quoteOf(item) + own[i]);
   const body = lines.length === 1 ? lines[0] : lines.map((line, i) => `${i + 1}. ${line}`).join('\n');
@@ -164,7 +165,7 @@ export function buildUserMessage({ guildName, channelName, authorName, items, co
   const contextLines = context.map((m, i) => {
     const stale = m.timestamp != null && referenceTimestamp - m.timestamp > STALE_CONTEXT_MS;
     const time = stale ? `[${formatTime(m.timestamp)}] ` : '';
-    return `- ${time}${indexed ? `#${i + 1} ` : ''}${m.authorName}: ${m.content}`;
+    return `- ${time}${indexed ? `#${i + 1} ` : ''}${m.authorName}: ${rewriteLinks(m.content)}`;
   });
   return [header, 'contexto recente do canal (mais antigo primeiro):', ...contextLines, 'mensagens novas:', body, reminder].join('\n');
 }
@@ -232,6 +233,7 @@ export async function askClaude({ key, mode, prompt, store, config, backend = cl
           messageCount,
           sessionLimits: config.session,
           commandCodeUsage: config.commandCodeUsage ?? null,
+          oldMessageTools: config.oldMessageTools ?? false,
         },
         prompt,
       }),

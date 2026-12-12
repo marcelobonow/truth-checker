@@ -21,6 +21,9 @@ import { createUserQuotaStore, estimateCostUsd, readQuotaSettings, USER_TIERS } 
 import { createDisabledMonitor, createMonitor } from './monitor.js';
 import { createBackendMetricHandler } from './monitor-events.js';
 import { logger } from './logger.js';
+import { createHistoryScope } from './history.js';
+import { startMcpServer } from './mcp-server.js';
+import { writeMcpConfig } from './commandcode.js';
 import { BACKEND, TARGET_USER_IDS, TARGET_ROLE_IDS, FULL_ACCESS_GUILD_IDS, MENTION_ANYONE, MENTIONS_AND_REPLIES_ONLY, BOT_NAME_ALIASES, JUDGE, CONTEXT, SESSION, RESET_ON_START, IMAGES, FILES } from './settings.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -209,6 +212,17 @@ try {
   userQuotaStore = createUserQuotaStore(path.join(ROOT, 'user-quotas.db'), quotaSettings.limits);
 } catch (err) {
   fatal(new Error(`não consegui iniciar o controle de cotas: ${err.message}`));
+}
+// Servidor MCP de mensagens antigas (modo web do Command Code): ver processBatch.
+let mcpServer = null;
+if (backend.name === 'commandcode') {
+  try {
+    mcpServer = await startMcpServer({ onError: (m) => logger.warn(m) });
+  } catch (err) {
+    logger.warn(`servidor MCP do Discord não iniciou (${err.message}); o modo web segue sem mensagens antigas`);
+  }
+  if (!mcpServer) writeMcpConfig(config.webDir, null);
+  config.oldMessageTools = mcpServer !== null;
 }
 if (RESET_ON_START) {
   const n = store.clearAll();
@@ -1106,6 +1120,7 @@ async function shutdown(signal) {
   await client.destroy();
   monitor.close();
   userQuotaStore.close();
+  await mcpServer?.close().catch((err) => logger.warn(`falha ao fechar o servidor MCP: ${err.message}`));
   process.exit(0);
 }
 process.on('SIGINT', () => shutdown('SIGINT'));
@@ -1201,6 +1216,7 @@ async function processBatch(items, run) {
   });
   const metricsEvents = createBackendMetricHandler({ monitor, generationId, backendName: backend.name, fallbackModel: requestedModel });
   let backendSucceeded = false;
+  let registration = null;
   const onEvent = (event, metadata) => {
     metricsEvents(event, metadata);
     const activity = backend.describeEvent(event);
@@ -1228,6 +1244,10 @@ async function processBatch(items, run) {
       emphasizeQuote: backend.name === 'commandcode' || backend.name === 'codex',
       userPrompt, forceReply,
     });
+    if (mcpServer && mode === 'web') {
+      registration = mcpServer.register(createHistoryScope({ client, channel: last.channel, requesterId: userId, isAdmin: userId === ADMIN_USER_ID, beforeId: items[0].message.id, botId: client.user.id }));
+      writeMcpConfig(config.webDir, registration.url);
+    }
     const res = await askClaude({ key, mode, prompt, store, config, backend, onEvent, signal, now, messageCount: items.length + context.length, model: entry?.model, effort: entry ? entry.effort ?? null : undefined });
     backendSucceeded = !res.isError;
     const noReply = backendSucceeded && isNoReply(res.text);
@@ -1299,6 +1319,7 @@ async function processBatch(items, run) {
     await send(last, `⚠️ ${err.message}`).catch(() => {});
   } finally {
     typing.stop();
+    registration?.release();
   }
 }
 

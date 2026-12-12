@@ -23,7 +23,7 @@ test('buildRequest web: allowlist só web, sem skills, sem yolo, com teto de tur
   assert.ok(args.includes('-p'));
   assert.equal(flagValue(args, '--output-format'), 'json');
   assert.ok(args.includes('--skip-onboarding') && args.includes('--trust') && args.includes('--no-auto-update'));
-  assert.equal(modOption(args, 'tools'), 'web_search,web_fetch,search_tools');
+  assert.equal(modOption(args, 'tools'), 'web_search,web_fetch,search_tools,mcp__discord__list_servers,mcp__discord__list_channels,mcp__discord__history_list,mcp__discord__history_read');
   assert.ok(args.includes('--no-skills'));
   assert.ok(!args.includes('--yolo'));
   assert.equal(flagValue(args, '--max-turns'), '8');
@@ -118,6 +118,8 @@ test('describeEvent traduz ferramentas, bloqueios e texto em atividade legível'
   assert.equal(cc.describeEvent(queued('write_file', { file_path: 'C:/x/a.js' })), 'editando arquivo: C:/x/a.js');
   assert.equal(cc.describeEvent(queued('glob', { pattern: '*' })), 'usando ferramenta glob');
   assert.equal(cc.describeEvent(queued('search_tools', { query: 'select:web_search' })), null);
+  assert.equal(cc.describeEvent(queued('mcp__discord__history_list', { query: 'deploy' })), 'lendo mensagens antigas: "deploy"');
+  assert.equal(cc.describeEvent(queued('mcp__discord__list_servers', {})), 'listando servidores do Discord');
   assert.equal(cc.describeEvent({ type: 'event', event: { type: 'tool_denied', toolCallId: 't', toolName: 'monitor_command' } }), 'ferramenta negada: monitor_command');
   assert.equal(cc.describeEvent({ type: 'event', event: { type: 'message_end', content: [{ type: 'thinking', thinking: 'x' }, { type: 'text', text: 'Olá' }] } }), 'gerando resposta');
   assert.equal(cc.describeEvent({ type: 'event', event: { type: 'message_end', content: [{ type: 'tool_use', name: 'web_search' }] } }), null);
@@ -131,6 +133,20 @@ test('isSessionMissing reconhece a mensagem do CLI no stderr ou na mensagem do e
   assert.equal(cc.isSessionMissing(err), true);
   assert.equal(cc.isSessionMissing(new Error('No session "x" found to resume.')), true);
   assert.equal(cc.isSessionMissing(new Error('command-code excedeu o tempo limite')), false);
+});
+
+test('writeMcpConfig grava .mcp.json com o servidor discord (type http) e remove o arquivo com url null', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-mcp-'));
+  const file = path.join(dir, '.mcp.json');
+  try {
+    cc.writeMcpConfig(dir, 'http://127.0.0.1:4000/mcp/abc');
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { mcpServers: { discord: { type: 'http', url: 'http://127.0.0.1:4000/mcp/abc' } } });
+    cc.writeMcpConfig(dir, null);
+    assert.equal(fs.existsSync(file), false);
+    assert.doesNotThrow(() => cc.writeMcpConfig(dir, null));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('webDir é a pasta vazia commandcode/web; supportsUsage é true (uso do plano pela API do CLI)', () => {

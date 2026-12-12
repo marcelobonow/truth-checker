@@ -2,8 +2,10 @@ import { formatCommandCodeUsage } from './usage.js';
 
 // Metadados por chamada; não confundem o teto de reinício do bot com a janela do modelo.
 export function prependRuntimeInfo(prompt, { backend, mode, model, effort, maxTurns, runtime = {} }) {
+  // Mensagens antigas do Discord: só quando o servidor MCP do bot está no ar (runtime.oldMessageTools).
+  const oldMessageTools = runtime.oldMessageTools ? ', mcp__discord__list_servers, mcp__discord__list_channels, mcp__discord__history_list, mcp__discord__history_read' : '';
   const tools = backend === 'commandcode'
-    ? { web: 'web_search, web_fetch, search_tools', vision: 'read_file, search_tools', full: 'todas as ferramentas disponibilizadas pelo CLI (tools=*)' }
+    ? { web: `web_search, web_fetch, search_tools${oldMessageTools}`, vision: 'read_file, search_tools', full: 'todas as ferramentas disponibilizadas pelo CLI (tools=*)' }
     : backend === 'claude'
       ? { web: 'WebSearch, WebFetch', vision: 'Read', full: 'ferramentas padrão do Claude Code, incluindo leitura, escrita, execução e busca web; inventário exato definido pelo CLI' }
       : { web: 'busca web; shell desativado', vision: 'imagem anexada diretamente; busca web e shell desativados', full: 'ferramentas disponibilizadas pelo Codex CLI, incluindo shell e busca web' };
