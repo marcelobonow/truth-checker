@@ -38,7 +38,7 @@ Codex em `src/settings.js`. Design original em
   camada de texto (por exemplo, escaneados) não recebem OCR.
 - Menções de quem não está na whitelist são ignoradas (`MENTION_ANYONE = true`
   em `src/settings.js` liga respostas a qualquer menção, em modo web).
-- Mensagens em sequência são agrupadas: o bot espera `BATCH_DELAY_MS` (7 s)
+- Mensagens em sequência são agrupadas: o bot espera `BATCH_DELAY_MS` (5 s)
   sem novas mensagens e responde ao lote de uma vez. Se o autor manda outra
   mensagem enquanto o lote dele ainda está gerando, a geração é cancelada e
   tudo volta para a espera, para sair uma resposta só.

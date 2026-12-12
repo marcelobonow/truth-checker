@@ -95,3 +95,11 @@ test('size conta os lotes esperando fechar e zera depois do flush', async () => 
   assert.equal(batcher.size(), 0);
   assert.deepEqual(flushed, ['a', 'b']);
 });
+
+test('add com prazo 0 fecha o lote sem esperar o padrão', async () => {
+  const flushes = [];
+  const batcher = createBatcher({ delayMs: 1_000, onFlush: (key, items) => flushes.push({ key, items }) });
+  batcher.add('c1', 'a', 0);
+  await sleep(10);
+  assert.deepEqual(flushes, [{ key: 'c1', items: ['a'] }]);
+});

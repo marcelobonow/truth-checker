@@ -1,7 +1,7 @@
 import './environment.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ApplicationCommandOptionType, Client, Events, GatewayIntentBits, InteractionContextType, Partials, LabelBuilder, MessageFlags, ModalBuilder, Status, TextInputBuilder, TextInputStyle } from 'discord.js';
+import { ActionRowBuilder, ApplicationCommandOptionType, ButtonBuilder, ButtonStyle, Client, Events, GatewayIntentBits, InteractionContextType, Partials, LabelBuilder, MessageFlags, ModalBuilder, Status, TextInputBuilder, TextInputStyle } from 'discord.js';
 import { createSessionStore } from './sessions.js';
 import { createQueue } from './queue.js';
 import { createBatcher } from './batcher.js';
@@ -16,6 +16,7 @@ import { collectImages, analyzeImages } from './images.js';
 import { collectFiles, readFiles, rejectedNonImages } from './files.js';
 import { createModelStore, DEFAULT_MODEL_CHOICE, formatModelList, normalizeChoices, choiceValue, choiceName, searchChoices } from './models.js';
 import { filterByOutputCost, formatAvailableModels, modelsToChoices, quotaPrice } from './model-catalog.js';
+import { createUserSettingsStore } from './user-settings.js';
 import { createUserPromptStore, replyPromptList, MAX_USER_PROMPT_LENGTH } from './user-prompts.js';
 import { createUserQuotaStore, estimateCostUsd, readQuotaSettings, USER_TIERS } from './user-quotas.js';
 import { createDisabledMonitor, createMonitor } from './monitor.js';
@@ -31,6 +32,7 @@ const env = process.env;
 const ADMIN_USER_ID = env.ADMIN_USER_ID?.trim() || null;
 const PROMPT_MODAL_ID = 'user-prompt-editor';
 const PROMPT_INPUT_ID = 'prompt-text';
+const SETTINGS_WAIT_BUTTON_ID = 'settings:wait-messages';
 // Intervalo mínimo entre dois avisos de DM para o mesmo usuário free.
 const DM_FREE_COOLDOWN_MS = 10 * 60_000;
 const DM_FREE_MESSAGE = 'A conversa no privado é exclusiva para usuários **VIP** e **Premium**. Para liberar, adquira um plano ou fale com **tuctuctuc.** no Discord.';
@@ -117,7 +119,7 @@ const config = {
   webDir: backend.webDir(ROOT),
   bin,
   timeoutMs: Number(env.CLAUDE_TIMEOUT_MS) || 600_000,
-  batchDelayMs: Number(env.BATCH_DELAY_MS) || 7_000,
+  batchDelayMs: Number(env.BATCH_DELAY_MS) || 5_000,
   extraPrompt: { web: prompts.web.text, full: prompts.full.text },
   model: { vision: MODEL.vision || undefined },
   effort: { web: EFFORT.web || undefined, full: EFFORT.full || undefined, vision: EFFORT.vision || undefined },
@@ -204,6 +206,12 @@ try {
   userPromptStore = createUserPromptStore(path.join(ROOT, 'user-prompts.db'), { onError: (msg) => logger.warn(msg) });
 } catch (err) {
   fatal(new Error(`não consegui abrir user-prompts.db: ${err.message}`));
+}
+let userSettingsStore;
+try {
+  userSettingsStore = createUserSettingsStore(path.join(ROOT, 'user-settings.db'), { onError: (msg) => logger.warn(msg) });
+} catch (err) {
+  fatal(new Error(`não consegui abrir user-settings.db: ${err.message}`));
 }
 let quotaSettings;
 let userQuotaStore;
@@ -405,6 +413,7 @@ const COMMANDS = [
     description: 'Abre o editor do seu prompt personalizado',
     contexts: GUILD_AND_DM,
   },
+  { name: 'settings', description: 'Mostra e altera suas configurações do bot', contexts: GUILD_AND_DM },
   { name: 'prompt-list', description: 'Mostra os prompts personalizados completos', contexts: [InteractionContextType.Guild] },
   {
     name: 'status-list',
@@ -489,6 +498,39 @@ function canUse(interaction) {
     : canUseDm(interaction.user.id);
 }
 
+// Tela do /settings: estado atual e um botão por opção.
+function settingsMessage(userId) {
+  const { waitMessages } = userSettingsStore.get(userId);
+  const seconds = config.batchDelayMs / 1000;
+  const content = [
+    '**Suas configurações**',
+    `Esperar mais mensagens antes de responder: **${waitMessages ? 'ligado' : 'desligado'}**`,
+    waitMessages
+      ? `O bot espera ${seconds}s sem mensagens novas suas (mais, enquanto você digita) e responde todas de uma vez.`
+      : 'O bot começa a responder assim que cada mensagem chega.',
+  ].join('\n');
+  const button = new ButtonBuilder()
+    .setCustomId(SETTINGS_WAIT_BUTTON_ID)
+    .setLabel(waitMessages ? 'Desligar a espera' : 'Ligar a espera')
+    .setStyle(waitMessages ? ButtonStyle.Secondary : ButtonStyle.Primary);
+  return { content, components: [new ActionRowBuilder().addComponents(button)] };
+}
+
+// Prazo do lote do autor: o padrão, ou 0 (fecha já) se desligou a espera.
+const batchDelayFor = (userId) => (userSettingsStore.get(userId).waitMessages ? config.batchDelayMs : 0);
+
+// Modelo que responde ao usuário, como no processBatch: a escolha do /model,
+// ou o padrão global quando não há escolha ou ela saiu da lista atual.
+function formatActiveModel(userId) {
+  const savedChoice = modelStore?.get(userId);
+  const userEntry = entryByValue.get(savedChoice);
+  if (userEntry) return `Modelo ativo: \`${choiceName(userEntry)}\` (escolhido por você no \`/model\`)`;
+  const defaultEntry = entryByValue.get(modelStore?.getDefault(backend.name));
+  const name = defaultEntry ? choiceName(defaultEntry) : (config.model.web ?? 'padrão do CLI');
+  const note = savedChoice ? `; sua escolha \`${savedChoice}\` não está mais na lista` : '';
+  return `Modelo ativo: \`${name}\` (padrão${note})`;
+}
+
 // Valor da escolha do /model e /model-default: na lista dinâmica, "modelo" e
 // "esforco" vêm em campos separados e viram "model:effort" (ou só "model").
 function selectedChoice(interaction) {
@@ -498,6 +540,21 @@ function selectedChoice(interaction) {
 }
 
 client.on(Events.InteractionCreate, async (interaction) => {
+  if (interaction.isButton()) {
+    if (interaction.customId !== SETTINGS_WAIT_BUTTON_ID) return;
+    if (!canUse(interaction)) {
+      await interaction.reply({ content: interaction.guildId ? 'Sem permissão.' : DM_FREE_MESSAGE, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const userId = interaction.user.id;
+    if (!userSettingsStore.setWaitMessages(userId, !userSettingsStore.get(userId).waitMessages)) {
+      await interaction.reply({ content: '⚠️ Não consegui salvar a configuração.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    logger.info({ autor: interaction.user.displayName, esperar: userSettingsStore.get(userId).waitMessages }, 'configuração alterada: esperar mensagens');
+    await interaction.update(settingsMessage(userId));
+    return;
+  }
   if (interaction.isModalSubmit()) {
     if (interaction.customId !== PROMPT_MODAL_ID) return;
     const ephemeral = { flags: MessageFlags.Ephemeral };
@@ -579,7 +636,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     return;
   }
   if (interaction.commandName === 'quota') {
-    const content = formatQuota(userQuotaStore.inspect(interaction.user.id), isAdmin);
+    const content = `${formatQuota(userQuotaStore.inspect(interaction.user.id), isAdmin)}\n${formatActiveModel(interaction.user.id)}`;
     await interaction.reply({ content, ...ephemeral });
     return;
   }
@@ -878,6 +935,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
     return;
   }
 
+  if (interaction.commandName === 'settings') {
+    await interaction.reply({ ...settingsMessage(interaction.user.id), ...ephemeral });
+    return;
+  }
+
   if (interaction.commandName === 'prompt-list') {
     await replyPromptList(interaction, userPromptStore.list(), {
       onError: (err) => logger.warn({ err, userId: interaction.user.id }, 'não foi possível enviar os prompts no privado'),
@@ -889,7 +951,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 // Autor de um lote em espera começou a digitar: a janela de silêncio recomeça,
 // para a mensagem que ele está escrevendo entrar no mesmo lote.
 client.on(Events.TypingStart, (typing) => {
-  if (typing.user.bot) return;
+  if (typing.user.bot || !userSettingsStore.get(typing.user.id).waitMessages) return;
   if (batcher.touch(`${typing.channel.id}:${typing.user.id}`, config.typingDelayMs)) {
     logger.info({ canal: typing.channel.name ? `#${typing.channel.name}` : 'DM', autor: typing.member?.displayName ?? typing.user.displayName }, `digitando: lote espera mais ${config.typingDelayMs / 1000}s`);
   }
@@ -964,6 +1026,7 @@ client.on(Events.MessageCreate, async (message) => {
     })
     .catch((err) => logger.warn({ canal: where, autor: who }, `leitura de anexos falhou (${err.message}); seguindo sem eles`));
   const key = `${message.channelId}:${message.author.id}`;
+  const delay = batchDelayFor(message.author.id);
   // Autor mandou mensagem nova com o lote dele na fila ou buscando contexto: cancela e o
   // lote antigo volta para a espera junto com a nova, para uma resposta só.
   // Se a geração de verdade já começou (pesquisa na web etc.), ela segue e a
@@ -971,12 +1034,12 @@ client.on(Events.MessageCreate, async (message) => {
   const cancelled = inflight.cancel(key);
   if (cancelled) {
     logger.info({ canal: where, autor: who }, `geração cancelada: autor mandou mensagem nova (${cancelled.length} mensagens voltam ao lote)`);
-    for (const old of cancelled) batcher.add(key, old);
+    for (const old of cancelled) batcher.add(key, old, delay);
   } else if (inflight.isLocked(key)) {
     logger.info({ canal: where, autor: who }, 'autor mandou mensagem nova durante a geração: vai para um lote novo, depois da resposta atual');
   }
-  const size = batcher.add(key, item);
-  logger.info(`esperando ${config.batchDelayMs / 1000}s sem novas mensagens para fechar o lote (${size} na espera)`);
+  const size = batcher.add(key, item, delay);
+  logger.info(delay > 0 ? `esperando ${delay / 1000}s sem novas mensagens para fechar o lote (${size} na espera)` : `espera desligada pelo autor: lote fecha já (${size} na espera)`);
 });
 
 // Conversa privada: admin, VIP e Premium são atendidos como se tivessem
@@ -1012,13 +1075,14 @@ async function handleDirectMessage(message) {
     })
     .catch((err) => logger.warn({ canal: 'DM', autor: who }, `leitura de anexos falhou (${err.message}); seguindo sem eles`));
   const key = `${message.channelId}:${userId}`;
+  const delay = batchDelayFor(userId);
   const cancelled = inflight.cancel(key);
   if (cancelled) {
     logger.info({ canal: 'DM', autor: who }, `geração cancelada: autor mandou mensagem nova (${cancelled.length} mensagens voltam ao lote)`);
-    for (const old of cancelled) batcher.add(key, old);
+    for (const old of cancelled) batcher.add(key, old, delay);
   }
-  const size = batcher.add(key, item);
-  logger.info(`esperando ${config.batchDelayMs / 1000}s sem novas mensagens para fechar o lote (${size} na espera)`);
+  const size = batcher.add(key, item, delay);
+  logger.info(delay > 0 ? `esperando ${delay / 1000}s sem novas mensagens para fechar o lote (${size} na espera)` : `espera desligada pelo autor: lote fecha já (${size} na espera)`);
 }
 
 // Mensagem citada vira item.quoted (do bot ou de outra pessoa; replyToBot diz
@@ -1120,6 +1184,7 @@ async function shutdown(signal) {
   await client.destroy();
   monitor.close();
   userQuotaStore.close();
+  userSettingsStore.close();
   await mcpServer?.close().catch((err) => logger.warn(`falha ao fechar o servidor MCP: ${err.message}`));
   process.exit(0);
 }

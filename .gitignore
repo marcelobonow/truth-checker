@@ -12,3 +12,4 @@ conversas/
 memorias-conversas/
 estado-analise-conversas.json
 commandcode/web/.mcp.json
+user-settings.db*
