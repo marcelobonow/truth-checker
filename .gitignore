@@ -5,6 +5,7 @@ models.db*
 user-prompts.db*
 user-quotas.db*
 monitor.db*
+memory.db*
 logs/
 src/users.js
 imagens/

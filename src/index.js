@@ -354,6 +354,19 @@ const monitorSampler = setInterval(sampleConnection, 30_000);
 monitorSampler.unref?.();
 sampleConnection();
 
+// Limpeza dos dados brutos do monitor além da retenção (2 semanas; ver
+// MONITOR_RETENTION_MS em monitor.js). Roda na subida — é o que corta o
+// acúmulo histórico de uma vez — e depois a cada 24h.
+function pruneMonitor() {
+  const result = monitor.pruneOld();
+  if (result?.total > 0) {
+    logger.info({ removidos: result.removed, total: result.total }, 'monitor.db: dados brutos antigos removidos');
+  }
+}
+pruneMonitor();
+const monitorPruner = setInterval(pruneMonitor, 24 * 60 * 60 * 1000);
+monitorPruner.unref?.();
+
 // Destilação diária das memórias (23h America/Sao_Paulo por padrão): modelo
 // barato resume o dia de cada pessoa num perfil curto. Manual via /memoria atualizar.
 let lastMemoryAnalysisDay = null;

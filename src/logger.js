@@ -20,6 +20,10 @@ export const logger = pino({
           frequency: 'daily',
           dateFormat: 'yyyy-MM-dd',
           mkdir: true,
+          // Retenção de 2 semanas: na rotação diária o pino-roll apaga os
+          // logs além dos 14 mais recentes (inclusive os de processos
+          // anteriores, daí removeOtherLogFiles).
+          limit: { count: 14, removeOtherLogFiles: true },
         },
       },
     ],
