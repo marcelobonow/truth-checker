@@ -29,10 +29,11 @@ import { writeMcpConfig } from './commandcode.js';
 import { writeClaudeMcpConfig } from './claude.js';
 import { createMemoryStore, selectCaptureWindow, captureMessages as storeCaptureMessages, formatProfileForPrompt, dayKeyOf, analyzeDay } from './memory.js';
 import { createMemoryScope } from './memory-scope.js';
-import { shouldReact, reactReceived, markWorking, markDone, markError, markCancelled, queuePosition } from './feedback.js';
+import { shouldReact, markDone, markError, markCancelled, queuePosition, addExpressiveReaction, createPlaceholder, editPlaceholder, discardPlaceholder } from './feedback.js';
+import { requestedReaction, isLaughyMessage, LAUGH_EMOJI } from './reactions.js';
 import { quotaEmbed, statusEmbed, metricsEmbed, modelListEmbed, userModelListEmbed, promptListEmbed, helpEmbed, memoriaEmbed, stopButtonsRow, threadButtonsRow, modelSelectMenu, threadNameFor } from './ui.js';
 import { askWithRetry, formatFriendlyError, userPromptBlock } from './bridge.js';
-import { BACKEND, TARGET_USER_IDS, TARGET_ROLE_IDS, FULL_ACCESS_GUILD_IDS, MENTION_ANYONE, MENTIONS_AND_REPLIES_ONLY, BOT_NAME_ALIASES, JUDGE, CONTEXT, SESSION, RESET_ON_START, IMAGES, FILES, MEMORY } from './settings.js';
+import { BACKEND, TARGET_USER_IDS, TARGET_ROLE_IDS, FULL_ACCESS_GUILD_IDS, MENTION_ANYONE, MENTIONS_AND_REPLIES_ONLY, BOT_NAME_ALIASES, JUDGE, CONTEXT, SESSION, RESET_ON_START, IMAGES, FILES, MEMORY, REACTIONS } from './settings.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const env = process.env;
@@ -41,6 +42,7 @@ const PROMPT_MODAL_ID = 'user-prompt-editor';
 const PROMPT_INPUT_ID = 'prompt-text';
 const SETTINGS_MODAL_ID = 'user-settings';
 const SETTINGS_WAIT_INPUT_ID = 'wait-messages';
+const SETTINGS_REACTIONS_INPUT_ID = 'expressive-reactions';
 // Intervalo mínimo entre dois avisos de DM para o mesmo usuário free.
 const DM_FREE_COOLDOWN_MS = 10 * 60_000;
 const DM_FREE_MESSAGE = 'A conversa no privado é exclusiva para usuários **VIP** e **Premium**. Para liberar, adquira um plano ou fale com **tuctuctuc.** no Discord.';
@@ -587,14 +589,40 @@ function canUse(interaction) {
 
 // Modal do /settings: uma opção por campo, já com o valor atual.
 function settingsModal(userId) {
-  const { waitMessages } = userSettingsStore.get(userId);
+  const { waitMessages, expressiveReactions } = userSettingsStore.get(userId);
   return new ModalBuilder()
     .setCustomId(SETTINGS_MODAL_ID)
     .setTitle('Suas configurações')
     .addLabelComponents(new LabelBuilder()
       .setLabel('Esperar mais mensagens antes de responder')
       .setDescription(`Marcado: espera ${config.batchDelayMs / 1000}s sem mensagens novas suas e responde todas juntas.`)
-      .setCheckboxComponent(new CheckboxBuilder().setCustomId(SETTINGS_WAIT_INPUT_ID).setDefault(waitMessages)));
+      .setCheckboxComponent(new CheckboxBuilder().setCustomId(SETTINGS_WAIT_INPUT_ID).setDefault(waitMessages)))
+    .addLabelComponents(new LabelBuilder()
+      .setLabel('Bot reagir com emoji (😂, 🍆...)')
+      .setDescription('Marcado: o bot ri de mensagem boba e obedece pedidos como "reaja com 🍆" (além do ✅ quando responde).')
+      .setCheckboxComponent(new CheckboxBuilder().setCustomId(SETTINGS_REACTIONS_INPUT_ID).setDefault(expressiveReactions)));
+}
+
+// Reações expressivas valem para o autor do lote: ligadas no servidor
+// (REACTIONS) e na preferência do usuário (/settings, padrão ligado).
+const reactionsEnabledFor = (userId) => Boolean(REACTIONS?.enabled) && userSettingsStore.get(userId).expressiveReactions;
+const autoLaughEnabledFor = (userId) => reactionsEnabledFor(userId) && Boolean(REACTIONS?.autoLaugh);
+
+// Reação expressiva imediata na chegada da mensagem: pedido explícito
+// ("reaja com 🍆", vale o emoji literal ou o da palavra pedida) ou risada
+// local (😂 para "kkkkkk"/"😂😂"/"engraçado..."). Sem modelo, sem cota.
+function maybeExpressiveOnArrival(item) {
+  if (!reactionsEnabledFor(item.message.author.id)) return;
+  const requested = requestedReaction(item.content);
+  if (requested) {
+    void addExpressiveReaction(item.message, requested);
+    logger.info({ canal: whereOf(item.message), autor: displayName(item.message) }, `reação pedida na chegada: ${requested}`);
+    return;
+  }
+  if (autoLaughEnabledFor(item.message.author.id) && isLaughyMessage(item.content)) {
+    void addExpressiveReaction(item.message, LAUGH_EMOJI);
+    logger.info({ canal: whereOf(item.message), autor: displayName(item.message) }, 'risada na chegada: 😂');
+  }
 }
 
 // Prazo do lote do autor: o padrão, ou 0 (fecha já) se desligou a espera.
@@ -646,12 +674,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return;
     }
     const waitMessages = interaction.fields.getCheckbox(SETTINGS_WAIT_INPUT_ID);
-    if (!userSettingsStore.setWaitMessages(interaction.user.id, waitMessages)) {
+    const expressiveReactions = interaction.fields.getCheckbox(SETTINGS_REACTIONS_INPUT_ID);
+    if (!userSettingsStore.setWaitMessages(interaction.user.id, waitMessages)
+      || !userSettingsStore.setExpressiveReactions(interaction.user.id, expressiveReactions)) {
       await interaction.reply({ content: '⚠️ Não consegui salvar as configurações.', ...ephemeral });
       return;
     }
-    logger.info({ autor: interaction.user.displayName, esperar: waitMessages }, 'configurações salvas');
-    await interaction.reply({ content: `Configurações salvas. Esperar mais mensagens antes de responder: **${waitMessages ? 'ligado' : 'desligado'}**.`, ...ephemeral });
+    logger.info({ autor: interaction.user.displayName, esperar: waitMessages, reacoes: expressiveReactions }, 'configurações salvas');
+    await interaction.reply({ content: `Configurações salvas. Esperar mais mensagens antes de responder: **${waitMessages ? 'ligado' : 'desligado'}**. Bot reagir com emoji: **${expressiveReactions ? 'ligado' : 'desligado'}**.`, ...ephemeral });
     return;
   }
   if (interaction.isModalSubmit()) {
@@ -1268,7 +1298,7 @@ client.on(Events.MessageCreate, async (message) => {
   } else if (inflight.isLocked(key)) {
     logger.info({ canal: where, autor: who }, 'autor mandou mensagem nova durante a geração: vai para um lote novo, depois da resposta atual');
   }
-  if (shouldReact({ isTarget: item.target, mentionsBot })) void reactReceived(message);
+  maybeExpressiveOnArrival(item);
   startBatchTyping(key, message.channel);
   const size = batcher.add(key, item, delay);
   logger.info(delay > 0 ? `esperando ${delay / 1000}s sem novas mensagens para fechar o lote (${size} na espera)` : `espera desligada pelo autor: lote fecha já (${size} na espera)`);
@@ -1314,7 +1344,7 @@ async function handleDirectMessage(message) {
     logger.info({ canal: 'DM', autor: who }, `geração cancelada: autor mandou mensagem nova (${cancelled.length} mensagens voltam ao lote)`);
     for (const old of cancelled) batcher.add(key, old, delay);
   }
-  void reactReceived(message);
+  maybeExpressiveOnArrival(item);
   startBatchTyping(key, message.channel);
   const size = batcher.add(key, item, delay);
   logger.info(delay > 0 ? `esperando ${delay / 1000}s sem novas mensagens para fechar o lote (${size} na espera)` : `espera desligada pelo autor: lote fecha já (${size} na espera)`);
@@ -1610,9 +1640,12 @@ async function processBatch(items, run) {
   const typing = startTyping(last.channel);
   // A primeira chamada ao modelo pode ser a análise de uma imagem.
   inflight.lock(run);
-  for (const item of items) {
-    if (shouldReact({ isTarget: item.target, mentionsBot: item.mentionsBot })) void markWorking(item.message);
-  }
+  // Placeholder ⏳: mensagem do bot editada com a resposta ao fim (a reação
+  // ✅ na mensagem do usuário avisa que ela respondeu, já que editar não
+  // notifica). Só para quem o feedback atende; falhou, o envio é reply normal.
+  const placeholder = shouldReact({ isTarget: target, mentionsBot: forced })
+    ? await createPlaceholder(last)
+    : null;
   for (const item of items) {
     await attachImages(item, where).catch((err) => {
       logger.warn({ err, canal: where }, 'falha ao preparar imagens; seguindo sem elas');
@@ -1669,7 +1702,11 @@ async function processBatch(items, run) {
     }
     const res = await askWithRetry({ key, mode, prompt, store, config, backend, onEvent, signal, now, messageCount: items.length + context.length, model: entry?.model, effort: entry ? entry.effort ?? null : undefined, ephemeralContext });
     backendSucceeded = !res.isError;
-    const noReply = backendSucceeded && isNoReply(res.text);
+    // Limpeza única das diretivas: [responder: #n] (só vale para alvo) e
+    // [reagir: ...] saem do texto postado em qualquer lote; o NO_REPLY é
+    // lido do texto já limpo, então "[reagir: 😂] NO_REPLY" é só reação.
+    const parsed = parseDirective(res.text, { allowReplyTarget: target });
+    const noReply = backendSucceeded && isNoReply(parsed.text);
     if (!metricsEvents.hasTokenEvents(res.attemptNumber)) {
       for (const [index, usage] of (res.tokenUsage ?? []).entries()) {
         monitor.recordTokenUsage({
@@ -1700,14 +1737,25 @@ async function processBatch(items, run) {
     const stats = { segundos: elapsed, turnos: res.numTurns, custoEstimadoUsd: res.costUsd, mensagensNaSessao: store.info(key)?.messages };
     if (res.isError) {
       logger.error({ ...stats, subtype: res.subtype }, `${backend.name} retornou erro: ${preview(res.text)}`);
-      await send(last, formatFriendlyError(), { mentions: items.flatMap((i) => i.mentions ?? []) }).catch(() => {});
-      void markError(last, client.user.id);
+      await send(last, formatFriendlyError(), { mentions: items.flatMap((i) => i.mentions ?? []), placeholder }).catch(() => {});
+      if (shouldReact({ isTarget: target, mentionsBot: forced })) void markError(last, client.user.id);
       return;
+    }
+    // Reação expressiva do modelo ([reagir: ...], já fora do texto): na
+    // mensagem do lote ou na #n do contexto, inclusive quando o resto é
+    // NO_REPLY. Fica ao lado do ✅ de fim.
+    if (parsed.reactEmoji && reactionsEnabledFor(userId)) {
+      const reactTarget = parsed.reactTo
+        ? await resolveReplyTarget(last.channel, context[parsed.reactTo - 1], parsed.reactTo)
+        : last;
+      void addExpressiveReaction(reactTarget ?? last, parsed.reactEmoji);
+      logger.info({ canal: where, autor: displayName(last) }, `reação do modelo: ${parsed.reactEmoji}${parsed.reactTo ? ` na #${parsed.reactTo}` : ''}`);
     }
     if (noReply) {
       logger.info({ canal: where, autor: displayName(last), ...stats }, `${backend.name} decidiu não responder`);
+      void discardPlaceholder(placeholder);
     } else {
-      const { replyTo, text } = target ? parseDirective(res.text) : { replyTo: null, text: res.text };
+      const { replyTo, text } = parsed;
       const replyMessage = replyTo ? await resolveReplyTarget(last.channel, context[replyTo - 1], replyTo) : null;
       logger.info({ ...stats, chars: text.length, respondendoA: replyMessage ? `#${replyTo}` : undefined }, 'enviando para o discord');
       let components = [stopButtonsRow()];
@@ -1715,13 +1763,18 @@ async function processBatch(items, run) {
         components = [threadButtonsRow(), stopButtonsRow()];
         logger.info({ canal: where, chars: text.length }, 'resposta longa: sugerindo thread com botão (sem criar automaticamente)');
       }
-      const sentOk = await send(replyMessage ?? last, text, { mentions, components });
+      // Com placeholder, a resposta edita a mensagem ⏳ (salvo reply a outra
+      // pessoa do contexto, que precisa ser mensagem nova para marcar; aí o
+      // ⏳ sai de cena agora para não ficar órfão).
+      if (replyMessage) void discardPlaceholder(placeholder);
+      const sentOk = await send(replyMessage ?? last, text, { mentions, components, placeholder: replyMessage ? null : placeholder });
       if (!sentOk) {
         monitor.setGenerationOutcome(generationId, 'delivery_failed');
+        void discardPlaceholder(placeholder);
         return;
       }
       monitor.markReplied({ id: generationId });
-      void markDone(last, client.user.id);
+      if (shouldReact({ isTarget: target, mentionsBot: forced })) void markDone(last, client.user.id);
       logger.info('resposta enviada');
     }
     const analyzedImages = items.flatMap((item) => item.images).filter((image) => 'description' in image);
@@ -1738,13 +1791,14 @@ async function processBatch(items, run) {
       if (backendSucceeded) monitor.setGenerationOutcome(generationId, 'delivery_cancelled');
       else monitor.finishGeneration({ id: generationId, modelSucceeded: false, outcome: 'cancelled' });
       logger.info({ canal: where, segundos: ((Date.now() - started) / 1000).toFixed(1) }, 'geração descartada');
+      void discardPlaceholder(placeholder);
       return;
     }
     if (backendSucceeded) monitor.setGenerationOutcome(generationId, 'delivery_failed');
     else monitor.finishGeneration({ id: generationId, modelSucceeded: false, outcome: 'failed' });
     logger.error({ err }, 'falha ao gerar resposta');
-    await send(last, formatFriendlyError(err), { mentions: items.flatMap((i) => i.mentions ?? []) }).catch(() => {});
-    void markError(last, client.user.id);
+    await send(last, formatFriendlyError(err), { mentions: items.flatMap((i) => i.mentions ?? []), placeholder }).catch(() => {});
+    if (shouldReact({ isTarget: target, mentionsBot: forced })) void markError(last, client.user.id);
   } finally {
     typing.stop();
     registration?.cleanup?.();
@@ -1826,7 +1880,7 @@ function startTyping(channel) {
   return { stop: () => clearInterval(timer), poke: tick };
 }
 
-async function send(message, text, { mentions = [], components, embeds } = {}) {
+async function send(message, text, { mentions = [], components, embeds, placeholder } = {}) {
   const chunks = splitMessage(text);
   if (!embeds && chunks.length === 0) return false;
   // Só as pessoas citadas do lote podem ser pingadas pelo texto gerado (nunca
@@ -1836,12 +1890,21 @@ async function send(message, text, { mentions = [], components, embeds } = {}) {
   const first = { content: chunks[0] ?? '', allowedMentions, flags };
   if (embeds) first.embeds = embeds;
   if (components) first.components = components;
-  try {
-    await message.reply(first);
-  } catch (err) {
-    // Mensagem original apagada durante o processamento: manda no canal mesmo assim
-    logger.warn(`reply falhou (${err.message}); enviando no canal`);
-    await message.channel.send(first);
+  // Placeholder ⏳ presente: a 1ª parte edita essa mensagem (sem nova
+  // notificação — por isso o ✅ na mensagem do usuário); falhou a edição,
+  // cai no reply normal abaixo. Consumido hoje, o placeholder sai de cena
+  // em qualquer desfecho: editou, vira a resposta; não editou, é apagado
+  // para não ficar um ⏳ órfão ao lado da resposta normal.
+  const edited = placeholder ? await editPlaceholder(placeholder, first) : false;
+  if (placeholder && !edited) void discardPlaceholder(placeholder);
+  if (!edited) {
+    try {
+      await message.reply(first);
+    } catch (err) {
+      // Mensagem original apagada durante o processamento: manda no canal mesmo assim
+      logger.warn(`reply falhou (${err.message}); enviando no canal`);
+      await message.channel.send(first);
+    }
   }
   for (const chunk of chunks.slice(1)) {
     await message.channel.send({ content: chunk, allowedMentions, flags });

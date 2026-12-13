@@ -1,5 +1,6 @@
 import * as claude from './claude.js';
 import { NO_REPLY } from './prompts.js';
+import { parseReactDirective } from './reactions.js';
 import { formatImage } from './images.js';
 import { formatFile } from './files.js';
 import { rewriteLinks } from './links.js';
@@ -186,17 +187,32 @@ const preview = (text, max = 80) => {
 // de reply na mensagem #n do contexto (1-based). Devolve o índice e o texto
 // sem a diretiva e sem o que veio antes dela (alguns modelos anunciam "a
 // resposta para postar é:" antes; isso não vai para o Discord).
+// "[reagir: ...]" (src/reactions.js) pode vir na mesma linha ou logo depois:
+// pedido de reação expressiva, com o índice opcional da mensagem do contexto
+// (#n). As duas diretivas são removidas do texto postado.
 const DIRECTIVE_RE = /^\s*\[responder:\s*#(\d+)\]\s*\n?/i;
 const DIRECTIVE_MAX_LINE = 3; // linhas de preâmbulo toleradas antes da diretiva
 
-export function parseDirective(text) {
+export function parseDirective(text, { allowReplyTarget = true } = {}) {
   const lines = text.split('\n');
   for (let i = 0; i < Math.min(lines.length, DIRECTIVE_MAX_LINE + 1); i++) {
     const rest = lines.slice(i).join('\n');
     const m = rest.match(DIRECTIVE_RE);
-    if (m) return { replyTo: Number(m[1]), text: rest.slice(m[0].length).replace(/^\s+/, '') };
+    if (m) {
+      const after = rest.slice(m[0].length).replace(/^\s+/, '');
+      const parsed = parseReactDirective(after);
+      if (allowReplyTarget) {
+        return { replyTo: Number(m[1]), reactTo: parsed.reactTo, reactEmoji: parsed.emoji, text: parsed.text };
+      }
+      // Não-alvo não pode mandar reply à mensagem #n do contexto: o índice é
+      // ignorado, mas a diretiva é removida do texto postado (`parsed` já
+      // limpou um [reagir] logo depois dela; aqui cai o resto da linha).
+      const cleaned = parsed.text.replace(DIRECTIVE_RE, '').replace(/^\s+/, '');
+      return { replyTo: null, reactTo: parsed.reactTo, reactEmoji: parsed.emoji, text: cleaned };
+    }
   }
-  return { replyTo: null, text };
+  const parsed = parseReactDirective(text);
+  return { replyTo: null, reactTo: parsed.reactTo, reactEmoji: parsed.emoji, text: parsed.text };
 }
 
 export function isNoReply(text) {

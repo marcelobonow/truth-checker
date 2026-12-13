@@ -502,12 +502,38 @@ test('buildUserMessage: sem indexed, contexto sem índices e citados ignorados',
 });
 
 test('parseDirective: tira a linha [responder: #n] do começo e devolve o índice', () => {
-  assert.deepEqual(parseDirective('[responder: #3]\nMarx diz que...'), { replyTo: 3, text: 'Marx diz que...' });
-  assert.deepEqual(parseDirective('  [Responder: #12] \n\ntexto'), { replyTo: 12, text: 'texto' });
+  assert.deepEqual(parseDirective('[responder: #3]\nMarx diz que...'), { replyTo: 3, reactTo: null, reactEmoji: null, text: 'Marx diz que...' });
+  assert.deepEqual(parseDirective('  [Responder: #12] \n\ntexto'), { replyTo: 12, reactTo: null, reactEmoji: null, text: 'texto' });
 });
 
 test('parseDirective: sem diretiva devolve o texto intacto', () => {
-  assert.deepEqual(parseDirective('só texto'), { replyTo: null, text: 'só texto' });
+  assert.deepEqual(parseDirective('só texto'), { replyTo: null, reactTo: null, reactEmoji: null, text: 'só texto' });
+});
+
+test('parseDirective: [reagir: ...] sai do texto, com ou sem [responder: #n]', () => {
+  assert.deepEqual(
+    parseDirective('[reagir: 😂]\nQue engraçado'),
+    { replyTo: null, reactTo: null, reactEmoji: '😂', text: 'Que engraçado' },
+  );
+  assert.deepEqual(
+    parseDirective('[responder: #3] [reagir: 🍆 #3]\ntexto'),
+    { replyTo: 3, reactTo: 3, reactEmoji: '🍆', text: 'texto' },
+  );
+});
+
+test('parseDirective (não-alvo): [responder: #n] é ignorado e removido; [reagir: ...] continua valendo', () => {
+  assert.deepEqual(
+    parseDirective('[responder: #3] texto', { allowReplyTarget: false }),
+    { replyTo: null, reactTo: null, reactEmoji: null, text: 'texto' },
+  );
+  assert.deepEqual(
+    parseDirective('[responder: #3] [reagir: 🍆]\ntexto', { allowReplyTarget: false }),
+    { replyTo: null, reactTo: null, reactEmoji: '🍆', text: 'texto' },
+  );
+  assert.deepEqual(
+    parseDirective('[reagir: 😂] NO_REPLY', { allowReplyTarget: false }),
+    { replyTo: null, reactTo: null, reactEmoji: '😂', text: 'NO_REPLY' },
+  );
 });
 
 // ---- backend injetável (commandcode.js segue a mesma interface) ----

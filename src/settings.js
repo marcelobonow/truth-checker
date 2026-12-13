@@ -104,3 +104,10 @@ export const RESET_ON_START = true;
 // Memórias (src/memory.js): captura das interações por pessoa, destilada num
 // perfil curto ao fim do dia, e memória de links do servidor lida via MCP.
 export const MEMORY = { enabled: true, linkTtlDays: 30, captureMaxChars: 500, profileMaxChars: 800, analyzeHourLocal: 23 };
+
+// Reações expressivas (src/reactions.js + feedback.js): 😂 automático para
+// risada/mensagem boba, pedido explícito ("reaja com 🍆") e a diretiva
+// [reagir: ...] do modelo. Ficam ao lado do feedback de progresso
+// (a mensagem ⏳ editada + ✅), sem custo de modelo. enabled desliga tudo
+// de uma vez (o feedback continua); autoLaugh desligado mantém pedido e diretiva.
+export const REACTIONS = { enabled: true, autoLaugh: true };
