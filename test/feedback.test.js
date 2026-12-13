@@ -206,6 +206,16 @@ test('createPlaceholder: reply ⏳ com menções suprimidas; falha no reply cai 
   assert.deepEqual(replyBoom._payload, { content: '⏳', allowedMentions: { parse: [] } });
 });
 
+test('createPlaceholder envia os components (botão Parar) junto com o ⏳', async () => {
+  const row = { type: 1, components: [] };
+  const msg = {
+    reply: async (payload) => { msg._payload = payload; return { id: 'ph-3' }; },
+    channel: { send: async () => { throw new Error('não deve chegar aqui'); } },
+  };
+  await createPlaceholder(msg, [row]);
+  assert.deepEqual(msg._payload, { content: '⏳', allowedMentions: { parse: [] }, components: [row] });
+});
+
 test('createPlaceholder/editPlaceholder/discardPlaceholder nunca lançam e respeitam o contrato', async () => {
   assert.equal(await createPlaceholder(null), null);
   const doomed = {

@@ -1656,9 +1656,12 @@ async function processBatch(items, run) {
   // Placeholder ⏳: mensagem do bot editada com a resposta ao fim (a reação
   // ✅ na mensagem do usuário avisa que ela respondeu, já que editar não
   // notifica). Só para quem o feedback atende; falhou, o envio é reply normal.
+  // O botão Parar fica no ⏳ enquanto gera e sai na edição final. Mandar a
+  // mensagem tira o "digitando" do Discord, então ele é renovado logo em seguida.
   const placeholder = shouldReact({ isTarget: target, mentionsBot: forced })
-    ? await createPlaceholder(last)
+    ? await createPlaceholder(last, [stopButtonsRow()])
     : null;
+  if (placeholder) typing.poke();
   for (const item of items) {
     await attachImages(item, where).catch((err) => {
       logger.warn({ err, canal: where }, 'falha ao preparar imagens; seguindo sem elas');
@@ -1771,9 +1774,10 @@ async function processBatch(items, run) {
       const { replyTo, text } = parsed;
       const replyMessage = replyTo ? await resolveReplyTarget(last.channel, context[replyTo - 1], replyTo) : null;
       logger.info({ ...stats, chars: text.length, respondendoA: replyMessage ? `#${replyTo}` : undefined }, 'enviando para o discord');
-      let components = [stopButtonsRow()];
+      // A resposta final não tem Parar: a edição do ⏳ tira o botão.
+      let components = [];
       if (last.guildId && !last.channel?.isThread?.() && text.length > 1800) {
-        components = [threadButtonsRow(), stopButtonsRow()];
+        components = [threadButtonsRow()];
         logger.info({ canal: where, chars: text.length }, 'resposta longa: sugerindo thread com botão (sem criar automaticamente)');
       }
       // Com placeholder, a resposta edita a mensagem ⏳ (salvo reply a outra
@@ -1902,7 +1906,8 @@ async function send(message, text, { mentions = [], components, embeds, placehol
   const flags = MessageFlags.SuppressEmbeds;
   const first = { content: chunks[0] ?? '', allowedMentions, flags };
   if (embeds) first.embeds = embeds;
-  if (components) first.components = components;
+  // Com placeholder, components ausente vira [] para tirar o Parar dele na edição.
+  if (components || placeholder) first.components = components ?? [];
   // Placeholder ⏳ presente: a 1ª parte edita essa mensagem (sem nova
   // notificação — por isso o ✅ na mensagem do usuário); falhou a edição,
   // cai no reply normal abaixo. Consumido hoje, o placeholder sai de cena

@@ -114,16 +114,19 @@ export async function addExpressiveReaction(message, emoji) {
 }
 
 // Mensagem ⏳ do bot enquanto gera: reply à mensagem do lote (com fallback
-// para o canal se o reply falhar). Devolve a mensagem criada (para ser
-// editada com a resposta) ou null se não conseguiu mandar — nesse caso o
-// chamador envia a resposta como reply normal. Nunca lança.
-export async function createPlaceholder(message) {
+// para o canal se o reply falhar). `components` (ex.: botão Parar) vai junto
+// quando informado. Devolve a mensagem criada (para ser editada com a
+// resposta) ou null se não conseguiu mandar — nesse caso o chamador envia a
+// resposta como reply normal. Nunca lança.
+export async function createPlaceholder(message, components) {
   if (!message) return null;
+  const payload = { content: FEEDBACK_EMOJIS.placeholder, allowedMentions: { parse: [] } };
+  if (components) payload.components = components;
   try {
-    return await message.reply({ content: FEEDBACK_EMOJIS.placeholder, allowedMentions: { parse: [] } });
+    return await message.reply(payload);
   } catch {
     try {
-      return await message.channel?.send({ content: FEEDBACK_EMOJIS.placeholder, allowedMentions: { parse: [] } });
+      return await message.channel?.send(payload);
     } catch {
       return null;
     }
