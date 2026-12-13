@@ -30,13 +30,20 @@ function tempDir(t) {
 }
 
 function tempStore(t, options = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'truth-memory-'));
   const errors = [];
-  const store = createMemoryStore(path.join(tempDir(t), 'memory.db'), {
+  const store = createMemoryStore(path.join(dir, 'memory.db'), {
     onError: (msg) => errors.push(msg),
     ...options,
   });
-  t.after(() => store.close());
-  return { store, errors };
+  // No Windows o rmSync do diretório falha com EPERM enquanto o DatabaseSync
+  // estiver aberto, e hooks de t.after rodam na ordem de registro: o close
+  // precisa ser agendado ANTES do rmSync. Um único hook faz os dois em ordem.
+  t.after(() => {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { store, errors, dir };
 }
 
 test('LINK_TTL_MS é 30 dias e dayKeyOf usa America/Sao_Paulo', () => {
@@ -46,6 +53,15 @@ test('LINK_TTL_MS é 30 dias e dayKeyOf usa America/Sao_Paulo', () => {
   assert.equal(dayKeyOf(Date.UTC(2026, 6, 1, 12, 0)), '2026-07-01');
   assert.equal(dayKeyOf(new Date(Date.UTC(2026, 6, 1, 12, 0))), '2026-07-01');
   assert.equal(dayKeyOf('não é data'), null);
+});
+
+test('tempStore: teardown fecha o banco antes de apagar o diretório (sem EPERM no Windows)', (t) => {
+  const { store, dir } = tempStore(t);
+  assert.equal(fs.existsSync(path.join(dir, 'memory.db')), true);
+  assert.deepEqual(listProfiles(store), []);
+  // Hooks rodam na ordem de registro: este roda DEPOIS do hook do tempStore,
+  // então o diretório já deveria ter sido removido (banco fechado antes).
+  t.after(() => assert.equal(fs.existsSync(dir), false, 'diretório temporário deveria ter sido removido no teardown'));
 });
 
 test('selectCaptureWindow: alvo + vizinha anterior e posterior, dedup por id, kind por autor', () => {
