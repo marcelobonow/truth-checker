@@ -12,7 +12,7 @@ export function webDir(root) {
   return path.join(root, 'codex', 'web');
 }
 
-export function buildArgs({ mode, sessionId, workDir, model, effort, imageFile }) {
+export function buildArgs({ mode, sessionId, workDir, model, effort, imageFile, mcpUrl }) {
   if (!['web', 'full', 'vision'].includes(mode)) throw new Error(`modo desconhecido: ${mode}`);
 
   const args = ['exec'];
@@ -22,6 +22,10 @@ export function buildArgs({ mode, sessionId, workDir, model, effort, imageFile }
   if (model) args.push('--model', model);
   if (effort) args.push('--config', `model_reasoning_effort=${JSON.stringify(effort)}`);
   args.push('--config', `web_search=${JSON.stringify(mode === 'vision' ? 'disabled' : 'live')}`);
+  // Servidor MCP do bot (histórico + memória de links) só no modo web: a URL com
+  // o token por geração vai inline na CLI, nunca em arquivo do repo. Como o
+  // codex roda com --ignore-user-config, a config tem que vir por aqui mesmo.
+  if (mode === 'web' && mcpUrl) args.push('--config', `mcp_servers.discord.url=${JSON.stringify(mcpUrl)}`);
   args.push('--disable', 'apps', '--disable', 'multi_agent');
 
   if (mode === 'full') {
@@ -102,6 +106,13 @@ export function describeEvent(event) {
   if (event.type === 'item.started' || event.type === 'item.updated') {
     const item = event.item ?? {};
     if (item.type === 'agent_message') return 'gerando resposta';
+    // Chamada MCP genérica (histórico e memória de links do bot): o nome da
+    // ferramenta vem no item, então qualquer servidor entra sem tabela nova.
+    if (item.type === 'mcp_tool_call') {
+      const tool = item.tool ?? item.name ?? 'ferramenta MCP';
+      const server = item.server ? `${item.server}/` : '';
+      return `usando ${server}${tool}`;
+    }
     const describe = TOOL_ACTIVITY[item.type];
     return describe ? describe(item) : null;
   }
@@ -151,7 +162,7 @@ export function buildRequest({ mode, sessionId, workDir, extraPrompt, model, eff
     ? prompt.replace(/Descreva a imagem em .* com detalhe e sem repetição, seguindo as instruções do seu prompt\./, 'Descreva a imagem anexada com detalhe e sem repetição, seguindo as instruções do seu prompt.')
     : prompt;
   return {
-    args: buildArgs({ mode, sessionId, workDir, model, effort, imageFile }),
+    args: buildArgs({ mode, sessionId, workDir, model, effort, imageFile, mcpUrl: runtime?.mcpUrl }),
     prompt: adjustedPrompt,
     instructions: codexInstructions({ mode, workDir, extraPrompt }),
     sessionId,

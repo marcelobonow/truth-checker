@@ -142,12 +142,16 @@ const formatTime = (ts) => {
 // pessoa como se fosse para o bot; repete na própria citação que não é.
 // `forceReply` pode sobrescrever o padrão de menção/reply; o modo estrito usa
 // esses sinais só como filtro de entrada, sem obrigar uma resposta.
-export function buildUserMessage({ guildName, channelName, authorName, items, context = [], mentions = [], indexed = false, referenceTimestamp = Date.now(), emphasizeQuote = false, userPrompt, forceReply = items.some((i) => i.replyToBot || i.mentionsBot) }) {
+export function buildUserMessage({ guildName, channelName, authorName, items, context = [], mentions = [], indexed = false, referenceTimestamp = Date.now(), emphasizeQuote = false, userPrompt, forceReply = items.some((i) => i.replyToBot || i.mentionsBot), ephemeralBlocks = [] }) {
   let header = `[discord] servidor: ${guildName} | canal: #${channelName} | autor: ${authorName} | responder: ${forceReply ? 'sempre' : 'se couber'}`;
   if (indexed && mentions.length > 0) {
     header += `\npessoas citadas: ${mentions.map((m) => `${m.name} → <@${m.id}>`).join(', ')}`;
   }
   if (userPrompt) header += `\npreferência personalizada do autor (configurada via /prompt): ${JSON.stringify(userPrompt)}`;
+  for (const block of ephemeralBlocks ?? []) {
+    const text = String(block ?? '').trim();
+    if (text) header += `\n${text}`;
+  }
   // o que é do autor: anexos e descrições das imagens entram antes do texto
   const own = items.map((item) => [...(item.files ?? []).map(formatFile), ...(item.images ?? []).map(formatImage), rewriteLinks(item.content)].filter(Boolean).join(' '));
   // citação: do próprio bot (pode ser antiga ou de outra sessão) ou de outra pessoa
@@ -214,7 +218,7 @@ export function sessionResetReason(info, { maxMessages, maxContextTokens = 0, id
 // `model` (escolha do usuário, /model) sobrepõe o modelo do config; `effort`
 // idem para o esforço (a escolha pode fixar um por modelo; null = sem --effort,
 // mesmo com EFFORT do modo setado).
-export async function askClaude({ key, mode, prompt, store, config, backend = claude, runner = backend.run, onEvent, messageCount = 0, now = Date.now(), signal, model, effort }) {
+export async function askClaude({ key, mode, prompt, store, config, backend = claude, runner = backend.run, onEvent, messageCount = 0, now = Date.now(), signal, model, effort, ephemeralContext }) {
   const cwd = mode === 'full' ? config.workDir : config.webDir;
   const sessionReset = config.session ? sessionResetReason(store.info?.(key), config.session, now) : null;
   if (sessionReset) store.clear(key);
@@ -237,6 +241,9 @@ export async function askClaude({ key, mode, prompt, store, config, backend = cl
           sessionLimits: config.session,
           commandCodeUsage: config.commandCodeUsage ?? null,
           oldMessageTools: config.oldMessageTools ?? false,
+          mcpUrl: config.mcpUrl,
+          mcpConfigPath: config.mcpConfigPath,
+          ephemeralContext,
         },
         prompt,
       }),
@@ -263,4 +270,119 @@ export async function askClaude({ key, mode, prompt, store, config, backend = cl
     store.touch?.(key, messageCount, now, result.contextTokens);
   }
   return { ...result, sessionReset, attemptNumber: attempt };
+}
+
+// ---- Feedback imediato: retry com classificação de erro, mensagem amigável ----
+// (feature A: adições ao fim do arquivo; buildUserMessage não muda)
+
+export const GENERIC_ERROR_MESSAGE = '⚠️ Deu um erro ao gerar a resposta. Tente de novo em instantes; se persistir, avise um admin.';
+
+// Texto amigável para mostrar ao usuário em qualquer falha de geração. Nunca
+// expõe o erro cru (stderr/código do CLI) ao Discord; o parâmetro é aceito
+// para o chamador passar o erro sem pensar, mas é ignorado de propósito.
+export function formatFriendlyError(_err) {
+  return GENERIC_ERROR_MESSAGE;
+}
+
+const TRANSIENT_HTTP_STATUSES = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
+const TRANSIENT_NETWORK_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ECONNREFUSED', 'ENOTFOUND', 'EPIPE']);
+// (RegExp via construtor: literal não pode conter quebra de linha.)
+const TRANSIENT_TEXT_RE = new RegExp([
+  String.raw`time\s?out`, String.raw`timed\s+out`, String.raw`deadline\s+exceeded`,
+  String.raw`tempo\s+limite`, String.raw`excedeu\s+o\s+tempo`, String.raw`demorou\s+demais`,
+  String.raw`rate[-\s_]?limit`, String.raw`too\s+many\s+requests`, String.raw`limite\s+de\s+requisi`, String.raw`requisi[çc][õo]es\s+excedid`,
+  'ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ECONNREFUSED', 'ENOTFOUND', 'EPIPE',
+  String.raw`socket\s+hang\s+up`, String.raw`fetch\s+failed`, 'getaddrinfo',
+  String.raw`network\s+(error|failure|unreachable)`, String.raw`falha\s+de\s+rede`, String.raw`erro\s+de\s+rede`,
+  String.raw`connection\s+(reset|refused|closed|error|failed|timed\s+out)`, String.raw`conex[ãa]o\s+(resetada|recusada|fechada|perdida)`,
+  String.raw`service\s+unavailable`, String.raw`bad\s+gateway`, String.raw`temporarily\s+unavailable`, String.raw`service\s+temporarily`,
+  'overloaded', String.raw`server\s+is\s+(busy|overloaded)`, String.raw`tente\s+de\s+novo\s+em\s+instantes`,
+  String.raw`http[^\d]{0,10}(408|409|425|429|500|502|503|504)\b`, String.raw`status\s*(408|409|425|429|500|502|503|504)\b`,
+].join('|'), 'i');
+
+const numericStatus = (value) => {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number(value.trim());
+  return null;
+};
+
+// Erro vale uma nova tentativa? AbortError NUNCA (cancelamento é decisão, não
+// falha). Transitório: status HTTP de retry no `code` numérico ou em
+// `response.status`, código de rede transitório no `code` string, ou texto de
+// timeout/rate-limit/rede em `message`+`stderr` (o runner do CLI embrulha a
+// saída nesses campos).
+export function isTransientError(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.name === 'AbortError') return false;
+  const codeStatus = numericStatus(err.code);
+  if (codeStatus != null && TRANSIENT_HTTP_STATUSES.has(codeStatus)) return true;
+  const responseStatus = numericStatus(err.response?.status);
+  if (responseStatus != null && TRANSIENT_HTTP_STATUSES.has(responseStatus)) return true;
+  if (typeof err.code === 'string' && TRANSIENT_NETWORK_CODES.has(err.code.toUpperCase())) return true;
+  const text = `${err.message ?? ''}\n${err.stderr ?? ''}`;
+  return TRANSIENT_TEXT_RE.test(text);
+}
+
+function abortError() {
+  const err = new Error('operação abortada');
+  err.name = 'AbortError';
+  return err;
+}
+
+const defaultSleep = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) {
+    reject(abortError());
+    return;
+  }
+  const onAbort = () => {
+    clearTimeout(timer);
+    reject(abortError());
+  };
+  const timer = setTimeout(() => {
+    signal?.removeEventListener?.('abort', onAbort);
+    resolve();
+  }, ms);
+  signal?.addEventListener?.('abort', onAbort, { once: true });
+});
+
+// Espera entre tentativas respeitando o signal: já abortado não espera, e
+// abortar durante a espera (padrão ou sleep injetado que só resolve) vira
+// AbortError em vez de uma nova tentativa.
+async function sleepRespectingSignal(ms, signal, sleep) {
+  if (signal?.aborted) throw abortError();
+  await sleep(ms, signal);
+  if (signal?.aborted) throw abortError();
+}
+
+// `askClaude` com retry automático em erro transitório (no máximo `maxRetries`
+// tentativas extras, com `retryDelayMs` de espera entre elas). AbortError e
+// erro permanente propagam na primeira. O resultado e o erro final ganham
+// `attempts` = número de chamadas a `askClaude` (a retentativa interna de
+// sessão do askClaude conta como parte da mesma tentativa).
+export async function askWithRetry({ maxRetries = 1, retryDelayMs = 1500, sleep = defaultSleep, signal, ...params }) {
+  let attempts = 0;
+  for (;;) {
+    attempts += 1;
+    try {
+      const result = await askClaude({ ...params, signal });
+      return { ...result, attempts };
+    } catch (err) {
+      try { err.attempts = attempts; } catch { /* erro primitivo/congelado: propaga igual */ }
+      if (!err || err.name === 'AbortError' || !isTransientError(err) || attempts > maxRetries) throw err;
+      try {
+        await sleepRespectingSignal(retryDelayMs, signal, sleep);
+      } catch (sleepErr) {
+        // Cancelado durante a espera: o erro final é o AbortError, com attempts.
+        try { sleepErr.attempts = attempts; } catch { /* idem */ }
+        throw sleepErr;
+      }
+    }
+  }
+}
+
+// Bloco da preferência pessoal do autor para acrescentar ao prompt quando o
+// chamador quiser reforçá-la fora do cabeçalho. '' se não houver preferência.
+export function userPromptBlock(userPrompt) {
+  if (userPrompt == null || String(userPrompt).trim() === '') return '';
+  return `[memória do autor — preferência pessoal via /prompt, só para este autor nesta rodada]: ${JSON.stringify(userPrompt)}`;
 }

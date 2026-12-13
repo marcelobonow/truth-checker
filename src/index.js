@@ -1,23 +1,24 @@
 import './environment.js';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { ApplicationCommandOptionType, CheckboxBuilder, Client, Events, GatewayIntentBits, InteractionContextType, Partials, LabelBuilder, MessageFlags, ModalBuilder, Status, TextInputBuilder, TextInputStyle } from 'discord.js';
+import { ActionRowBuilder, ApplicationCommandOptionType, CheckboxBuilder, Client, Events, GatewayIntentBits, InteractionContextType, Partials, LabelBuilder, MessageFlags, ModalBuilder, Status, TextInputBuilder, TextInputStyle } from 'discord.js';
 import { createSessionStore } from './sessions.js';
 import { createQueue } from './queue.js';
 import { createBatcher } from './batcher.js';
 import { createInflight } from './inflight.js';
 import { splitMessage } from './split.js';
-import { resolveMode, isTarget, skipReason, sessionKey, buildUserMessage, isNoReply, askClaude, selectContext, parseDirective, formatStatus, sessionResetReason, hasText, mentionsByName, isDirectMessageToBot } from './bridge.js';
+import { resolveMode, isTarget, skipReason, sessionKey, buildUserMessage, isNoReply, selectContext, parseDirective, sessionResetReason, hasText, mentionsByName, isDirectMessageToBot } from './bridge.js';
 import { selectBackend } from './backend.js';
 import { judge, compileDictionary } from './heuristic.js';
 import { parseDictionary } from './dicionario.js';
 import { fetchUsage, formatUsage, fetchCommandCodeUsage, formatCommandCodeUsage } from './usage.js';
 import { collectImages, analyzeImages } from './images.js';
 import { collectFiles, readFiles, rejectedNonImages } from './files.js';
-import { createModelStore, DEFAULT_MODEL_CHOICE, formatModelList, normalizeChoices, choiceValue, choiceName, searchChoices } from './models.js';
+import { createModelStore, DEFAULT_MODEL_CHOICE, normalizeChoices, choiceValue, choiceName, searchChoices } from './models.js';
 import { filterByOutputCost, formatAvailableModels, modelsToChoices, quotaPrice } from './model-catalog.js';
 import { createUserSettingsStore } from './user-settings.js';
-import { createUserPromptStore, replyPromptList, MAX_USER_PROMPT_LENGTH } from './user-prompts.js';
+import { createUserPromptStore, MAX_USER_PROMPT_LENGTH } from './user-prompts.js';
 import { createUserQuotaStore, estimateCostUsd, readQuotaSettings, USER_TIERS } from './user-quotas.js';
 import { createDisabledMonitor, createMonitor } from './monitor.js';
 import { createBackendMetricHandler } from './monitor-events.js';
@@ -25,7 +26,13 @@ import { logger } from './logger.js';
 import { createHistoryScope } from './history.js';
 import { startMcpServer } from './mcp-server.js';
 import { writeMcpConfig } from './commandcode.js';
-import { BACKEND, TARGET_USER_IDS, TARGET_ROLE_IDS, FULL_ACCESS_GUILD_IDS, MENTION_ANYONE, MENTIONS_AND_REPLIES_ONLY, BOT_NAME_ALIASES, JUDGE, CONTEXT, SESSION, RESET_ON_START, IMAGES, FILES } from './settings.js';
+import { writeClaudeMcpConfig } from './claude.js';
+import { createMemoryStore, selectCaptureWindow, captureMessages as storeCaptureMessages, formatProfileForPrompt, dayKeyOf, analyzeDay } from './memory.js';
+import { createMemoryScope } from './memory-scope.js';
+import { shouldReact, reactReceived, markWorking, markDone, markError, markCancelled, queuePosition } from './feedback.js';
+import { quotaEmbed, statusEmbed, metricsEmbed, modelListEmbed, userModelListEmbed, promptListEmbed, helpEmbed, memoriaEmbed, stopButtonsRow, threadButtonsRow, modelSelectMenu, threadNameFor } from './ui.js';
+import { askWithRetry, formatFriendlyError, userPromptBlock } from './bridge.js';
+import { BACKEND, TARGET_USER_IDS, TARGET_ROLE_IDS, FULL_ACCESS_GUILD_IDS, MENTION_ANYONE, MENTIONS_AND_REPLIES_ONLY, BOT_NAME_ALIASES, JUDGE, CONTEXT, SESSION, RESET_ON_START, IMAGES, FILES, MEMORY } from './settings.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const env = process.env;
@@ -222,23 +229,46 @@ try {
 } catch (err) {
   fatal(new Error(`não consegui iniciar o controle de cotas: ${err.message}`));
 }
-// Servidor MCP de mensagens antigas (modo web do Command Code): ver processBatch.
-let mcpServer = null;
-if (backend.name === 'commandcode') {
+// Memórias por pessoa + links do servidor (memory.db): ver captureForMemory/processBatch.
+let memoryStore = null;
+if (MEMORY.enabled) {
   try {
-    mcpServer = await startMcpServer({ onError: (m) => logger.warn(m) });
+    memoryStore = createMemoryStore(path.join(ROOT, 'memory.db'), { onError: (msg) => logger.warn(msg) });
   } catch (err) {
-    logger.warn(`servidor MCP do Discord não iniciou (${err.message}); o modo web segue sem mensagens antigas`);
+    logger.warn(`não consegui abrir memory.db; memórias desativadas: ${err.message}`);
   }
-  if (!mcpServer) writeMcpConfig(config.webDir, null);
-  config.oldMessageTools = mcpServer !== null;
 }
+// Servidor MCP de mensagens antigas + memória de links (modo web, três backends): ver processBatch.
+let mcpServer = null;
+try {
+  mcpServer = await startMcpServer({ onError: (m) => logger.warn(m) });
+} catch (err) {
+  logger.warn(`servidor MCP do Discord não iniciou (${err.message}); o modo web segue sem mensagens antigas`);
+}
+if (!mcpServer && backend.name === 'commandcode') writeMcpConfig(config.webDir, null);
+config.oldMessageTools = mcpServer !== null;
 if (RESET_ON_START) {
   const n = store.clearAll();
   if (n > 0) logger.info(`sessões anteriores apagadas ao iniciar (${n})`);
 }
 const queue = createQueue();
 const inflight = createInflight();
+// Chaves com cancelamento pedido pelo usuário ainda na janela do batcher:
+// quando o lote fechar, é descartado em vez de gerar (ver onFlush abaixo).
+const cancelledKeys = new Set();
+// "digitando" desde a chegada (janela do lote), por chave canal:autor.
+const batchTyping = new Map();
+function startBatchTyping(key, channel) {
+  if (batchTyping.has(key) || !channel) return;
+  const tick = () => channel.sendTyping().catch(() => {});
+  tick();
+  const timer = setInterval(tick, 8_000);
+  batchTyping.set(key, timer);
+}
+function stopBatchTyping(key) {
+  const timer = batchTyping.get(key);
+  if (timer) { clearInterval(timer); batchTyping.delete(key); }
+}
 // Cada sessão é compartilhada no servidor, mas o contexto é do canal. O
 // marcador, portanto, precisa ser por sessão e canal: uma conversa em outro
 // canal não pode fazer o bot achar que já viu as mensagens deste aqui.
@@ -252,7 +282,18 @@ const clearContextMarkers = (session) => {
 const batcher = createBatcher({
   delayMs: config.batchDelayMs,
   onFlush: (key, items) => {
-    const run = inflight.start(key, items);
+    stopBatchTyping(key);
+    if (cancelledKeys.delete(key)) {
+      logger.info({ canal: whereOf(items.at(-1).message) }, 'lote descartado por cancelamento do usuário');
+      for (const item of items) void markCancelled(item.message, client.user?.id);
+      return;
+    }
+    const run = inflight.start(key, items, {
+      messageIds: items.map((i) => i.message.id),
+      authorId: items[0].message.author.id,
+      channelId: items[0].message.channelId,
+      guildId: items[0].message.guildId,
+    });
     Promise.all(items.map((item) => item.ready))
       .then(() => {
         const last = items.at(-1).message;
@@ -313,6 +354,25 @@ const monitorSampler = setInterval(sampleConnection, 30_000);
 monitorSampler.unref?.();
 sampleConnection();
 
+// Destilação diária das memórias (23h America/Sao_Paulo por padrão): modelo
+// barato resume o dia de cada pessoa num perfil curto. Manual via /memoria atualizar.
+let lastMemoryAnalysisDay = null;
+const memoryTimer = setInterval(async () => {
+  if (!memoryStore || shuttingDown) return;
+  try {
+    const hour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Sao_Paulo', hour: '2-digit', hourCycle: 'h23' }).format(new Date()));
+    const today = dayKeyOf(Date.now());
+    if (hour >= MEMORY.analyzeHourLocal && lastMemoryAnalysisDay !== today) {
+      lastMemoryAnalysisDay = today;
+      const result = await queue.add(() => runMemoryAnalysis(today));
+      logger.info({ dia: today, ...result }, 'análise diária de memória concluída');
+    }
+  } catch (err) {
+    logger.warn({ err }, 'falha no timer de memória');
+  }
+}, 60_000);
+memoryTimer.unref?.();
+
 client.on('shardReconnecting', (shardId) => {
   if (gatewayWasReady && !shuttingDown) monitor.openOutage({ shardId, cause: 'reconnecting' });
   refreshConnectionEpisode();
@@ -350,6 +410,32 @@ const COMMANDS = [
     }],
   },
   { name: 'reset', description: 'Reinicia a sessão do bot neste servidor (ou da conversa privada)', contexts: GUILD_AND_DM },
+  {
+    name: 'parar',
+    description: 'Cancela sua geração em andamento ou na fila neste canal',
+    contexts: GUILD_AND_DM,
+    options: [{
+      type: ApplicationCommandOptionType.User, name: 'usuario', description: 'Admin: cancela a geração desta pessoa neste canal', required: false,
+    }],
+  },
+  {
+    name: 'memoria',
+    description: 'Vê, apaga ou atualiza o que o bot lembra de você',
+    contexts: GUILD_AND_DM,
+    options: [
+      {
+        type: ApplicationCommandOptionType.Subcommand, name: 'ver', description: 'Mostra seu perfil lembrado (admin: o da pessoa marcada)',
+        options: [{ type: ApplicationCommandOptionType.User, name: 'usuario', description: 'Admin: pessoa cuja memória mostrar', required: false }],
+      },
+      { type: ApplicationCommandOptionType.Subcommand, name: 'apagar', description: 'Apaga seu perfil lembrado, capturas e links seus' },
+      { type: ApplicationCommandOptionType.Subcommand, name: 'esquecer-usuario', description: 'Admin: apaga a memória desta pessoa', options: [{ type: ApplicationCommandOptionType.User, name: 'usuario', description: 'Pessoa a esquecer', required: true }] },
+      { type: ApplicationCommandOptionType.Subcommand, name: 'listar', description: 'Admin: lista quem tem perfil lembrado' },
+      {
+        type: ApplicationCommandOptionType.Subcommand, name: 'atualizar', description: 'Admin: roda a análise de memória de um dia',
+        options: [{ type: ApplicationCommandOptionType.String, name: 'dia', description: 'Dia YYYY-MM-DD (vazio = hoje)', required: false }],
+      },
+    ],
+  },
   { name: 'status', description: 'Admin: mostra o uso do plano, a sessão e a fila de gerações', contexts: [InteractionContextType.Guild] },
   { name: 'quota', description: 'Mostra sua categoria, o uso no mês e o saldo da sua cota', contexts: GUILD_AND_DM },
   { name: 'metrics', description: 'Mostra desconexões e uso de tokens da última semana', contexts: [InteractionContextType.Guild] },
@@ -534,6 +620,24 @@ function selectedChoice(interaction) {
   return effort && model !== DEFAULT_MODEL_CHOICE ? `${model}:${effort}` : model;
 }
 
+// Cancela a geração do autor neste canal: aborta mesmo travada (fila/gerando)
+// e marca a chave para o lote ainda no batcher ser descartado ao fechar.
+function cancelGenerationFor(key, authorId) {
+  const items = inflight.cancelForUser(key);
+  if (items) {
+    stopBatchTyping(key);
+    for (const item of items) void markCancelled(item.message, client.user?.id);
+    logger.info({ canal: key, autor: authorId }, `geração cancelada pelo usuário (${items.length} mensagens)`);
+    return true;
+  }
+  if (batchTyping.has(key)) {
+    cancelledKeys.add(key);
+    stopBatchTyping(key);
+    return true;
+  }
+  return false;
+}
+
 client.on(Events.InteractionCreate, async (interaction) => {
   if (interaction.isModalSubmit() && interaction.customId === SETTINGS_MODAL_ID) {
     const ephemeral = { flags: MessageFlags.Ephemeral };
@@ -572,8 +676,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
     });
     await interaction.editReply(!saved ? '⚠️ Não consegui salvar seu prompt.'
       : !changed ? 'Prompt personalizado mantido.'
-        : prompt ? 'Prompt personalizado salvo. A próxima resposta começará uma nova sessão.'
-          : 'Prompt personalizado removido. A próxima resposta começará uma nova sessão.');
+        : prompt ? 'Prompt personalizado salvo. Vale a partir da sua próxima resposta, sem reiniciar a sessão.'
+          : 'Prompt personalizado removido. Vale a partir da sua próxima resposta.');
     return;
   }
   if (interaction.isAutocomplete() && (interaction.commandName === 'model' || interaction.commandName === 'model-default')) {
@@ -616,13 +720,57 @@ client.on(Events.InteractionCreate, async (interaction) => {
     await interaction.respond(choices);
     return;
   }
+  if (interaction.isButton() && interaction.customId === 'cancel-generation') {
+    const ephemeral = { flags: MessageFlags.Ephemeral };
+    const channelId = interaction.channelId;
+    const authorId = interaction.user.id;
+    const key = `${channelId}:${authorId}`;
+    const cancelled = cancelGenerationFor(key, authorId);
+    await interaction.reply({ content: cancelled ? '🛑 Geração cancelada.' : 'Não há geração sua em andamento neste canal.', ...ephemeral }).catch(() => {});
+    return;
+  }
+  if (interaction.isButton() && interaction.customId === 'start-thread') {
+    const ephemeral = { flags: MessageFlags.Ephemeral };
+    const message = interaction.message;
+    if (!message?.startThread || message.channel?.isThread?.()) {
+      await interaction.reply({ content: 'Não dá para abrir thread a partir desta mensagem.', ...ephemeral }).catch(() => {});
+      return;
+    }
+    await interaction.deferReply(ephemeral).catch(() => {});
+    try {
+      const topic = (message.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 60);
+      const authorName = message.author?.displayName ?? message.author?.username ?? 'conversa';
+      const thread = await message.startThread({ name: threadNameFor(topic, authorName), autoArchiveDuration: 1440 });
+      await interaction.editReply(`🧵 Thread criada: <#${thread.id}>`);
+      logger.info({ canal: whereOf(message), autor: interaction.user.displayName }, 'thread iniciada pelo botão');
+    } catch (err) {
+      logger.warn({ err }, 'falha ao iniciar thread pelo botão');
+      await interaction.editReply('Não consegui criar a thread agora. Tente o menu da mensagem (Criar thread).').catch(() => {});
+    }
+    return;
+  }
+  if (interaction.isStringSelectMenu() && interaction.customId === 'choose-model') {
+    const ephemeral = { flags: MessageFlags.Ephemeral };
+    if (!canUse(interaction)) {
+      await interaction.reply({ content: interaction.guildId ? 'Sem permissão.' : DM_FREE_MESSAGE, ...ephemeral }).catch(() => {});
+      return;
+    }
+    const value = interaction.values?.[0];
+    const entry = entryByValue.get(value);
+    const reset = value === DEFAULT_MODEL_CHOICE;
+    if (!value || (!reset && !entry)) {
+      await interaction.reply({ content: 'Esse modelo não está mais disponível. Use /model para escolher outro.', ...ephemeral }).catch(() => {});
+      return;
+    }
+    const saved = reset ? modelStore?.clear(interaction.user.id) : modelStore?.set(interaction.user.id, value);
+    await interaction.reply({ content: saved === false ? '⚠️ Não consegui salvar sua escolha.' : (reset ? 'Voltei ao modelo padrão.' : `Modelo definido: \`${choiceName(entry)}\`.`), ...ephemeral });
+    return;
+  }
   if (!interaction.isChatInputCommand()) return;
   const ephemeral = { flags: MessageFlags.Ephemeral };
   if (interaction.commandName === 'tuc-help') {
-    const lines = COMMANDS.filter((cmd) => interaction.guildId || cmd.contexts.includes(InteractionContextType.BotDM)).map(({ name, description }) => `\`/${name}\` · ${description}`);
-    const pages = splitMessage(lines.join('\n'));
-    await interaction.reply({ content: pages[0], ...ephemeral });
-    for (const content of pages.slice(1)) await interaction.followUp({ content, ...ephemeral });
+    const commands = COMMANDS.filter((cmd) => interaction.guildId || cmd.contexts.includes(InteractionContextType.BotDM));
+    await interaction.reply({ embeds: [helpEmbed(commands)], ...ephemeral });
     return;
   }
   const isAdmin = interaction.user.id === ADMIN_USER_ID;
@@ -631,8 +779,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
     return;
   }
   if (interaction.commandName === 'quota') {
-    const content = `${formatQuota(userQuotaStore.inspect(interaction.user.id), isAdmin)}\n${formatActiveModel(interaction.user.id)}`;
-    await interaction.reply({ content, ...ephemeral });
+    const q = userQuotaStore.inspect(interaction.user.id);
+    const menu = modelCommandsEnabled ? modelSelectMenu({ choices: modelChoices.slice(0, 25), placeholder: 'Trocar modelo rápido (opcional)' }) : null;
+    const payload = {
+      embeds: [quotaEmbed({ tier: q.tier, spentUsd: q.spentUsd, limitUsd: q.limitUsd, isAdmin, activeModel: formatActiveModel(interaction.user.id).replace(/^Modelo ativo:\s*/, '') })],
+      ...ephemeral,
+    };
+    if (menu) payload.components = [new ActionRowBuilder().addComponents(menu)];
+    await interaction.reply(payload);
     return;
   }
   if (interaction.commandName === 'status-list') {
@@ -801,7 +955,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         usage = 'Limite do plano: indisponível.';
       }
     }
-    await interaction.editReply(`${formatStatus(store.info(key), { ...config.session, queued: queue.size(), waiting: batcher.size() })} ${usage}`);
+    await interaction.editReply({ embeds: [statusEmbed({ info: store.info(key), ...config.session, queued: queue.size(), waiting: batcher.size(), usageText: usage })] });
     return;
   }
 
@@ -847,8 +1001,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
       'Últimas 24 horas · buckets UTC:',
       ...lines,
     ]);
-    await interaction.editReply({ content: pages[0], allowedMentions: { parse: [] } });
-    for (const content of pages.slice(1)) await interaction.followUp({ content, allowedMentions: { parse: [] }, ...ephemeral });
+    await interaction.editReply({ embeds: [metricsEmbed({ summary: metrics, daily: metrics.daily })], allowedMentions: { parse: [] } });
+    for (const content of pages) await interaction.followUp({ content, allowedMentions: { parse: [] }, ...ephemeral });
     return;
   }
 
@@ -863,6 +1017,90 @@ client.on(Events.InteractionCreate, async (interaction) => {
       logger.info({ canal: where }, 'sessão reiniciada');
       await interaction.editReply('Sessão reiniciada.');
     }).catch((err) => logger.error({ err }, 'falha no reset'));
+    return;
+  }
+
+  if (interaction.commandName === 'parar') {
+    const targetUser = interaction.options.getUser('usuario');
+    if (targetUser && !isAdmin) {
+      await interaction.reply({ content: 'Sem permissão para cancelar a geração de outra pessoa.', ...ephemeral });
+      return;
+    }
+    const authorId = targetUser?.id ?? interaction.user.id;
+    const position = queuePosition({ queueSize: queue.size(), batcherSize: batcher.size(), isRunning: inflight.isLocked(`${interaction.channelId}:${authorId}`) });
+    const cancelled = cancelGenerationFor(`${interaction.channelId}:${authorId}`, authorId);
+    await interaction.reply({
+      content: cancelled
+        ? `🛑 Geração cancelada${position ? ` (estava ${position})` : ''}.`
+        : 'Não há geração sua em andamento neste canal.',
+      ...ephemeral,
+    });
+    return;
+  }
+
+  if (interaction.commandName === 'memoria') {
+    if (!memoryStore) {
+      await interaction.reply({ content: 'Memórias desativadas neste bot.', ...ephemeral });
+      return;
+    }
+    const sub = interaction.options.getSubcommand();
+    const replyMemoria = async (userId) => {
+      const profile = memoryStore.getProfile(userId);
+      const prompt = userPromptStore.get(userId);
+      const model = modelStore?.get(userId);
+      const links = interaction.guildId ? memoryStore.listLinks(interaction.guildId, { limit: 50 }).filter((l) => l.authorId === userId).length : 0;
+      await interaction.reply({
+        embeds: [memoriaEmbed({ userId, profile: profile?.summary, prompt, model, linksCount: links })],
+        allowedMentions: { parse: [] }, ...ephemeral,
+      });
+    };
+    if (sub === 'ver') {
+      const target = interaction.options.getUser('usuario');
+      if (target && !isAdmin) {
+        await interaction.reply({ content: 'Você só pode ver a sua própria memória.', ...ephemeral });
+        return;
+      }
+      await replyMemoria(target?.id ?? interaction.user.id);
+      return;
+    }
+    if (sub === 'apagar') {
+      memoryStore.deleteProfile(interaction.user.id);
+      userPromptStore.clear(interaction.user.id);
+      await interaction.reply({ content: 'Sua memória foi apagada. As mensagens no Discord continuam lá.', ...ephemeral });
+      return;
+    }
+    if (sub === 'esquecer-usuario') {
+      if (!isAdmin) { await interaction.reply({ content: 'Sem permissão.', ...ephemeral }); return; }
+      const target = interaction.options.getUser('usuario', true);
+      memoryStore.deleteProfile(target.id);
+      await interaction.reply({ content: `Memória de <@${target.id}> apagada.`, allowedMentions: { parse: [] }, ...ephemeral });
+      return;
+    }
+    if (sub === 'listar') {
+      if (!isAdmin) { await interaction.reply({ content: 'Sem permissão.', ...ephemeral }); return; }
+      const rows = memoryStore.listProfiles(interaction.guildId ?? undefined);
+      const lines = rows.map((r) => `- <@${r.userId}> · atualizado ${r.updatedAt ? new Date(r.updatedAt).toISOString().slice(0, 10) : '—'}`);
+      await interaction.reply({ embeds: [modelListEmbed({ title: 'Perfis lembrados', lines: lines.length ? lines : ['Nenhum perfil ainda.'] })], allowedMentions: { parse: [] }, ...ephemeral });
+      return;
+    }
+    if (sub === 'atualizar') {
+      if (!isAdmin) { await interaction.reply({ content: 'Sem permissão.', ...ephemeral }); return; }
+      const dia = interaction.options.getString('dia')?.trim() || dayKeyOf(Date.now());
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dia)) {
+        await interaction.reply({ content: 'Informe o dia como YYYY-MM-DD.', ...ephemeral });
+        return;
+      }
+      await interaction.deferReply(ephemeral);
+      try {
+        const result = await runMemoryAnalysis(dia);
+        await interaction.editReply(`Análise de ${dia} concluída: ${result.analyzed} perfil(is) atualizado(s) de ${result.users} pessoa(s) capturada(s).`);
+      } catch (err) {
+        logger.error({ err, dia }, 'falha na análise manual de memória');
+        await interaction.editReply('Não consegui rodar a análise agora. Tente de novo em instantes.');
+      }
+      return;
+    }
+    await interaction.reply({ content: 'Use /memoria ver, apagar ou (admin) listar/atualizar/esquecer-usuario.', ...ephemeral });
     return;
   }
 
@@ -895,18 +1133,16 @@ client.on(Events.InteractionCreate, async (interaction) => {
     // cheia da categoria, já que não tem limite).
     const quota = userQuotaStore.inspect(interaction.user.id);
     const budgetUsd = isAdmin ? quota.limitUsd : Math.max(quota.limitUsd - quota.spentUsd, 0);
-    const text = dynamicModels
-      ? formatAvailableModels(availableModels, { budgetUsd })
-      : ['Modelos disponíveis:', ...modelChoices.map((entry) => `- ${choiceName(entry)}`)].join('\n');
-    const pages = splitMessage(text);
-    await interaction.reply({ content: pages[0], ...ephemeral });
-    for (const content of pages.slice(1)) await interaction.followUp({ content, ...ephemeral });
+    const lines = dynamicModels
+      ? formatAvailableModels(availableModels, { budgetUsd }).split('\n')
+      : modelChoices.map((entry) => `- ${choiceName(entry)}`);
+    await interaction.reply({ embeds: [modelListEmbed({ title: 'Modelos disponíveis', lines })], ...ephemeral });
     return;
   }
 
   if (interaction.commandName === 'user-model-list') {
     const rows = (modelStore?.list() ?? []).map((row) => ({ ...row, model: entryByValue.has(row.model) ? choiceName(entryByValue.get(row.model)) : row.model }));
-    await interaction.reply({ content: formatModelList(rows), allowedMentions: { parse: [] }, ...ephemeral });
+    await interaction.reply({ embeds: [userModelListEmbed(rows)], allowedMentions: { parse: [] }, ...ephemeral });
     return;
   }
 
@@ -936,9 +1172,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
 
   if (interaction.commandName === 'prompt-list') {
-    await replyPromptList(interaction, userPromptStore.list(), {
-      onError: (err) => logger.warn({ err, userId: interaction.user.id }, 'não foi possível enviar os prompts no privado'),
-    });
+    await interaction.reply({ embeds: [promptListEmbed(userPromptStore.list())], allowedMentions: { parse: [] }, ...ephemeral });
     return;
   }
 });
@@ -1020,6 +1254,7 @@ client.on(Events.MessageCreate, async (message) => {
       await attachFiles(item, reference, { where, who });
     })
     .catch((err) => logger.warn({ canal: where, autor: who }, `leitura de anexos falhou (${err.message}); seguindo sem eles`));
+  captureLinksNow([item]);
   const key = `${message.channelId}:${message.author.id}`;
   const delay = batchDelayFor(message.author.id);
   // Autor mandou mensagem nova com o lote dele na fila ou buscando contexto: cancela e o
@@ -1033,6 +1268,8 @@ client.on(Events.MessageCreate, async (message) => {
   } else if (inflight.isLocked(key)) {
     logger.info({ canal: where, autor: who }, 'autor mandou mensagem nova durante a geração: vai para um lote novo, depois da resposta atual');
   }
+  if (shouldReact({ isTarget: item.target, mentionsBot })) void reactReceived(message);
+  startBatchTyping(key, message.channel);
   const size = batcher.add(key, item, delay);
   logger.info(delay > 0 ? `esperando ${delay / 1000}s sem novas mensagens para fechar o lote (${size} na espera)` : `espera desligada pelo autor: lote fecha já (${size} na espera)`);
 });
@@ -1069,6 +1306,7 @@ async function handleDirectMessage(message) {
       await attachFiles(item, reference, { where: 'DM', who });
     })
     .catch((err) => logger.warn({ canal: 'DM', autor: who }, `leitura de anexos falhou (${err.message}); seguindo sem eles`));
+  captureLinksNow([item]);
   const key = `${message.channelId}:${userId}`;
   const delay = batchDelayFor(userId);
   const cancelled = inflight.cancel(key);
@@ -1076,6 +1314,8 @@ async function handleDirectMessage(message) {
     logger.info({ canal: 'DM', autor: who }, `geração cancelada: autor mandou mensagem nova (${cancelled.length} mensagens voltam ao lote)`);
     for (const old of cancelled) batcher.add(key, old, delay);
   }
+  void reactReceived(message);
+  startBatchTyping(key, message.channel);
   const size = batcher.add(key, item, delay);
   logger.info(delay > 0 ? `esperando ${delay / 1000}s sem novas mensagens para fechar o lote (${size} na espera)` : `espera desligada pelo autor: lote fecha já (${size} na espera)`);
 }
@@ -1174,34 +1414,148 @@ async function shutdown(signal) {
   logger.info(`sinal ${signal} recebido, desligando`);
   shuttingDown = true;
   clearInterval(monitorSampler);
+  clearInterval(memoryTimer);
   monitor.finishConnectionEpisode({ endedAt: Date.now(), reason: 'shutdown' });
   monitor.closeOpenOutages({ endedAt: Date.now(), reason: 'shutdown' });
   await client.destroy();
   monitor.close();
   userQuotaStore.close();
   userSettingsStore.close();
+  memoryStore?.close?.();
   await mcpServer?.close().catch((err) => logger.warn(`falha ao fechar o servidor MCP: ${err.message}`));
   process.exit(0);
 }
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
+// Monta o runtime com o adaptador MCP do backend ativo (URL tokenizada por
+// chamada). Retorna { runtime, cleanup }; cleanup apaga a config temporária e
+// solta o registro. Sem mcpServer, devolve runtime vazio e cleanup no-op.
+function runtimeWithMcp({ channel, requesterId, isAdmin, beforeId }) {
+  if (!mcpServer) return { runtime: {}, cleanup: () => {} };
+  const histScope = createHistoryScope({ client, channel, requesterId, isAdmin, beforeId, botId: client.user?.id });
+  const memScope = channel?.guildId && memoryStore
+    ? createMemoryScope({ store: memoryStore, guildId: channel.guildId, requesterId, isAdmin })
+    : null;
+  const scope = memScope ? {
+    tools: [...histScope.tools, ...memScope.tools],
+    call: (name, args) => (name.startsWith('memory_') ? memScope.call(name, args) : histScope.call(name, args)),
+  } : histScope;
+  const registration = mcpServer.register(scope);
+  const runtime = { oldMessageTools: true, mcpUrl: registration.url };
+  config.mcpUrl = registration.url;
+  let dir = null;
+  if (backend.name === 'commandcode') writeMcpConfig(config.webDir, registration.url);
+  else if (backend.name === 'claude') {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-mcp-'));
+    runtime.mcpConfigPath = writeClaudeMcpConfig(dir, registration.url);
+  } else if (backend.name === 'codex') runtime.mcpUrl = registration.url;
+  const cleanup = () => {
+    if (dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* temp já limpo */ } }
+    if (backend.name === 'commandcode') writeMcpConfig(config.webDir, null);
+    config.mcpUrl = undefined;
+    config.mcpConfigPath = undefined;
+    registration.release();
+  };
+  return { runtime, cleanup };
+}
+
+// Captura imediata dos links da chegada (memória de links, 30 dias).
+function captureLinksNow(items) {
+  if (!memoryStore || !items?.length) return;
+  try {
+    for (const item of items) {
+      const guildId = item.message.guildId;
+      if (!guildId) continue;
+      const urls = [...new Set((item.content ?? '').match(/https?:\/\/[^\s<>]+/g) ?? [])]
+        .map((u) => u.replace(/[>)\].,;:!?]+$/, '')).filter(Boolean);
+      for (const url of urls.slice(0, 5)) {
+        memoryStore.addLink({
+          guildId, topic: item.message.channel?.name ? `#${item.message.channel.name}` : null,
+          summary: (item.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 120) || null,
+          url, messageId: item.message.id, channelId: item.message.channelId, authorId: item.message.author.id,
+        });
+      }
+    }
+  } catch (err) {
+    logger.warn({ err }, 'falha ao capturar links');
+  }
+}
+
+// Captura das interações da pessoa com vizinhas (memória por pessoa) e dos
+// links postados (memória de links, 30 dias). Best-effort: nunca trava o lote.
+function captureForMemory(items) {
+  if (!memoryStore || !items?.length) return;
+  try {
+    const lastItem = items.at(-1);
+    const guildId = lastItem.message.guildId;
+    const channelId = lastItem.message.channelId;
+    const windowRows = selectCaptureWindow(
+      items.map((i) => ({
+        id: i.message.id, authorId: i.message.author.id, authorName: displayName(i.message),
+        content: i.content ?? i.message.cleanContent ?? '', timestamp: i.message.createdTimestamp,
+      })),
+      { targetUserId: lastItem.message.author.id, botId: client.user?.id },
+    );
+    storeCaptureMessages(memoryStore, windowRows, { guildId, channelId });
+    if (guildId) {
+      for (const item of items) {
+        const urls = [...new Set((item.content ?? '').match(/https?:\/\/[^\s<>]+/g) ?? [])]
+          .map((u) => u.replace(/[>)\].,;:!?]+$/, '')).filter(Boolean);
+        for (const url of urls.slice(0, 5)) {
+          memoryStore.addLink({
+            guildId, topic: lastItem.channel?.name ? `#${lastItem.channel.name}` : null,
+            summary: (item.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 120) || null,
+            url, messageId: item.message.id, channelId, authorId: item.message.author.id,
+          });
+        }
+      }
+    }
+  } catch (err) {
+    logger.warn({ err }, 'falha ao capturar memória');
+  }
+}
+
+// Runner do modelo barato para a destilação diária (sem sessão, modo web).
+async function memoryRunModel(promptText) {
+  const res = await backend.run({
+    ...backend.buildRequest({
+      mode: 'web', workDir: config.webDir, extraPrompt: '', prompt: promptText,
+      model: config.model?.vision ?? config.model?.web ?? undefined,
+      effort: config.effort?.vision ?? config.effort?.web ?? undefined,
+      runtime: {},
+    }),
+    cwd: config.webDir, bin: config.bin, timeoutMs: 120_000,
+  });
+  return res.text ?? '';
+}
+
+async function runMemoryAnalysis(dayISO) {
+  if (!memoryStore) return { users: 0, analyzed: 0 };
+  return analyzeDay({
+    store: memoryStore, dayISO,
+    runModel: memoryRunModel,
+    onError: (msg) => logger.warn(msg),
+  });
+}
+
 async function processBatch(items, run) {
   const { signal } = run;
   if (signal.aborted) return; // cancelado enquanto esperava na fila
+  captureForMemory(items);
   const { message: last, target, dm = false } = items.at(-1);
   const mode = resolveMode({ guildId: last.guildId, authorId: last.author.id }, config);
   const key = sessionKey({ guildId: last.guildId, isTarget: target, mode, userId: last.author.id });
   const where = whereOf(last);
-  const { prompt: userPrompt, updatedAt: promptUpdatedAt } = userPromptStore.getState(last.author.id);
-  const promptChanged = store.get(key) && promptUpdatedAt != null && promptUpdatedAt >= store.startedAt(key);
+  const { prompt: userPrompt } = userPromptStore.getState(last.author.id);
+  // (sem reset por troca de prompt: ele e o perfil entram como bloco efêmero)
   // só a whitelist pode fazer o bot marcar/responder outra pessoa
   const mentions = target ? uniqueBy(items.flatMap((i) => i.mentions ?? []), (m) => m.id) : [];
   const now = Date.now();
   // A sessão retomada já conhece o que recebeu anteriormente. Só acrescenta
   // as mensagens posteriores ao seu marcador neste canal (até o limite de
   // CONTEXT.channel), evitando duplicar o contexto a cada chamada.
-  const fresh = promptChanged || !store.get(key) || sessionResetReason(store.info(key), config.session, now) !== null;
+  const fresh = !store.get(key) || sessionResetReason(store.info(key), config.session, now) !== null;
   const marker = contextMarkerKey(key, last.channelId);
   const { full: fullContext, fresh: context } = await fetchContext(items, fresh ? undefined : sentUpTo.get(marker));
   const forced = items.some((i) => i.replyToBot || i.mentionsBot);
@@ -1250,14 +1604,13 @@ async function processBatch(items, run) {
     return;
   }
   if (fresh) clearContextMarkers(key);
-  if (promptChanged) {
-    store.clear(key);
-    logger.info({ canal: where, autor: displayName(last) }, 'sessão reiniciada após mudança do prompt personalizado');
-  }
 
   const typing = startTyping(last.channel);
   // A primeira chamada ao modelo pode ser a análise de uma imagem.
   inflight.lock(run);
+  for (const item of items) {
+    if (shouldReact({ isTarget: item.target, mentionsBot: item.mentionsBot })) void markWorking(item.message);
+  }
   for (const item of items) {
     await attachImages(item, where).catch((err) => {
       logger.warn({ err, canal: where }, 'falha ao preparar imagens; seguindo sem elas');
@@ -1302,13 +1655,17 @@ async function processBatch(items, run) {
       indexed: target,
       referenceTimestamp: last.createdTimestamp,
       emphasizeQuote: backend.name === 'commandcode' || backend.name === 'codex',
-      userPrompt, forceReply,
+      userPrompt: undefined, forceReply,
     });
+    const ephemeralContext = [userPromptBlock(userPrompt), formatProfileForPrompt(memoryStore?.getProfile(userId) ?? null)].filter(Boolean).join('\n');
+    let mcpCleanup = () => {};
     if (mcpServer && mode === 'web') {
-      registration = mcpServer.register(createHistoryScope({ client, channel: last.channel, requesterId: userId, isAdmin: userId === ADMIN_USER_ID, beforeId: items[0].message.id, botId: client.user.id }));
-      writeMcpConfig(config.webDir, registration.url);
+      const wired = runtimeWithMcp({ channel: last.channel, requesterId: userId, isAdmin: userId === ADMIN_USER_ID, beforeId: items[0].message.id });
+      Object.assign(config, wired.runtime);
+      mcpCleanup = wired.cleanup;
+      registration = wired;
     }
-    const res = await askClaude({ key, mode, prompt, store, config, backend, onEvent, signal, now, messageCount: items.length + context.length, model: entry?.model, effort: entry ? entry.effort ?? null : undefined });
+    const res = await askWithRetry({ key, mode, prompt, store, config, backend, onEvent, signal, now, messageCount: items.length + context.length, model: entry?.model, effort: entry ? entry.effort ?? null : undefined, ephemeralContext });
     backendSucceeded = !res.isError;
     const noReply = backendSucceeded && isNoReply(res.text);
     if (!metricsEvents.hasTokenEvents(res.attemptNumber)) {
@@ -1341,7 +1698,8 @@ async function processBatch(items, run) {
     const stats = { segundos: elapsed, turnos: res.numTurns, custoEstimadoUsd: res.costUsd, mensagensNaSessao: store.info(key)?.messages };
     if (res.isError) {
       logger.error({ ...stats, subtype: res.subtype }, `${backend.name} retornou erro: ${preview(res.text)}`);
-      await send(last, `⚠️ ${backend.name} retornou erro (${res.subtype}): ${res.text}`);
+      await send(last, formatFriendlyError(), { mentions: items.flatMap((i) => i.mentions ?? []) }).catch(() => {});
+      void markError(last, client.user.id);
       return;
     }
     if (noReply) {
@@ -1350,11 +1708,18 @@ async function processBatch(items, run) {
       const { replyTo, text } = target ? parseDirective(res.text) : { replyTo: null, text: res.text };
       const replyMessage = replyTo ? await resolveReplyTarget(last.channel, context[replyTo - 1], replyTo) : null;
       logger.info({ ...stats, chars: text.length, respondendoA: replyMessage ? `#${replyTo}` : undefined }, 'enviando para o discord');
-      if (!await send(replyMessage ?? last, text)) {
+      let components = [stopButtonsRow()];
+      if (last.guildId && !last.channel?.isThread?.() && text.length > 1800) {
+        components = [threadButtonsRow(), stopButtonsRow()];
+        logger.info({ canal: where, chars: text.length }, 'resposta longa: sugerindo thread com botão (sem criar automaticamente)');
+      }
+      const sentOk = await send(replyMessage ?? last, text, { mentions, components });
+      if (!sentOk) {
         monitor.setGenerationOutcome(generationId, 'delivery_failed');
         return;
       }
       monitor.markReplied({ id: generationId });
+      void markDone(last, client.user.id);
       logger.info('resposta enviada');
     }
     const analyzedImages = items.flatMap((item) => item.images).filter((image) => 'description' in image);
@@ -1376,10 +1741,11 @@ async function processBatch(items, run) {
     if (backendSucceeded) monitor.setGenerationOutcome(generationId, 'delivery_failed');
     else monitor.finishGeneration({ id: generationId, modelSucceeded: false, outcome: 'failed' });
     logger.error({ err }, 'falha ao gerar resposta');
-    await send(last, `⚠️ ${err.message}`).catch(() => {});
+    await send(last, formatFriendlyError(err), { mentions: items.flatMap((i) => i.mentions ?? []) }).catch(() => {});
+    void markError(last, client.user.id);
   } finally {
     typing.stop();
-    registration?.release();
+    registration?.cleanup?.();
   }
 }
 
@@ -1458,17 +1824,22 @@ function startTyping(channel) {
   return { stop: () => clearInterval(timer), poke: tick };
 }
 
-async function send(message, text) {
+async function send(message, text, { mentions = [], components, embeds } = {}) {
   const chunks = splitMessage(text);
-  if (chunks.length === 0) return false;
-  const allowedMentions = { parse: ['users'], repliedUser: true }; // nunca @everyone/cargos vindos do texto gerado
+  if (!embeds && chunks.length === 0) return false;
+  // Só as pessoas citadas do lote podem ser pingadas pelo texto gerado (nunca
+  // parse livre de usuários, que deixaria uma página maliciosa marcar qualquer um).
+  const allowedMentions = { parse: [], users: [...new Set(mentions.map((m) => m.id).filter(Boolean))], repliedUser: true };
   const flags = MessageFlags.SuppressEmbeds;
+  const first = { content: chunks[0] ?? '', allowedMentions, flags };
+  if (embeds) first.embeds = embeds;
+  if (components) first.components = components;
   try {
-    await message.reply({ content: chunks[0], allowedMentions, flags });
+    await message.reply(first);
   } catch (err) {
     // Mensagem original apagada durante o processamento: manda no canal mesmo assim
     logger.warn(`reply falhou (${err.message}); enviando no canal`);
-    await message.channel.send({ content: chunks[0], allowedMentions, flags });
+    await message.channel.send(first);
   }
   for (const chunk of chunks.slice(1)) {
     await message.channel.send({ content: chunk, allowedMentions, flags });
@@ -1544,6 +1915,7 @@ client.login(token).catch((err) => {
   logger.error(`falha no login do Discord: ${err.message}`);
   shuttingDown = true;
   clearInterval(monitorSampler);
+  clearInterval(memoryTimer);
   monitor.finishConnectionEpisode({ endedAt: Date.now(), reason: 'shutdown' });
   monitor.closeOpenOutages({ endedAt: Date.now(), reason: 'shutdown' });
   monitor.close();

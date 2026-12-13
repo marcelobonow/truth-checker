@@ -3,6 +3,7 @@ import mammoth from 'mammoth';
 import WordExtractor from 'word-extractor';
 import { PDFParse } from 'pdf-parse';
 import path from 'node:path';
+import { safeFetch } from './url-guard.js';
 
 // Arquivos cujo conteúdo o bot pode extrair sem executar nada. O conteúdo é
 // limitado antes de entrar no prompt; PDFs/imagens escaneados sem texto não
@@ -82,7 +83,7 @@ export function collectFiles({ message, reference = null, directedToBot, isTarge
   return { files, rejected };
 }
 
-async function download(file, { maxBytes, fetchImpl }) {
+async function download(file, { maxBytes, fetchImpl = safeFetch }) {
   const res = await fetchImpl(file.url);
   if (!res.ok) throw new Error(`HTTP ${res.status} ao baixar ${file.url}`);
   const chunks = [];

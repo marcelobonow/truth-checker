@@ -1,3 +1,5 @@
+import path from 'node:path';
+import fs from 'node:fs';
 import { prependRuntimeInfo } from './runtime-prompt.js';
 import { runCli } from './runner.js';
 import { systemPrompt, NO_REPLY } from './prompts.js';
@@ -5,8 +7,11 @@ import { systemPrompt, NO_REPLY } from './prompts.js';
 export { NO_REPLY };
 
 const WEB_TOOLS = 'WebSearch,WebFetch';
+// Ferramentas do servidor MCP do bot (src/mcp-server.js), expostas ao modelo só
+// no modo web quando runtime.mcpConfigPath aponta a config efêmera do servidor.
+const DISCORD_MCP_TOOLS = 'mcp__discord__*';
 
-export function buildArgs({ mode, sessionId, workDir, extraPrompt, model, effort, maxTurns }) {
+export function buildArgs({ mode, sessionId, workDir, extraPrompt, model, effort, maxTurns, mcpConfigPath }) {
   const prompt = systemPrompt({ mode, workDir, extraPrompt });
   // stream-json (exige --verbose): um evento JSON por linha, o último é o resultado
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--append-system-prompt', prompt];
@@ -15,7 +20,12 @@ export function buildArgs({ mode, sessionId, workDir, extraPrompt, model, effort
   // menos tokens no system prompt e nada da máquina exposto a quem só menciona o bot.
   const lean = ['--strict-mcp-config', '--disable-slash-commands', '--setting-sources', ''];
   if (mode === 'web') {
-    args.push('--tools', WEB_TOOLS, '--allowedTools', WEB_TOOLS, ...lean);
+    // Com o servidor MCP do bot no ar (mcpConfigPath), o strict-mcp-config passa
+    // a significar "só este servidor" e as ferramentas dele entram na allowlist;
+    // sem ele, o desenho enxuto atual fica idêntico (nenhum servidor, só web).
+    const tools = mcpConfigPath ? `${WEB_TOOLS},${DISCORD_MCP_TOOLS}` : WEB_TOOLS;
+    if (mcpConfigPath) args.push('--mcp-config', mcpConfigPath);
+    args.push('--tools', tools, '--allowedTools', tools, ...lean);
     // teto de idas à web por resposta: cada resultado de busca entra no contexto
     if (maxTurns) args.push('--max-turns', String(maxTurns));
   }
@@ -108,6 +118,12 @@ const TOOL_ACTIVITY = {
   Read: (i) => `lendo arquivo: ${i.file_path}`,
   Edit: (i) => `editando arquivo: ${i.file_path}`,
   Write: (i) => `editando arquivo: ${i.file_path}`,
+  mcp__discord__list_servers: () => 'listando servidores do Discord',
+  mcp__discord__list_channels: () => 'listando canais do Discord',
+  mcp__discord__history_list: (i) => `lendo mensagens antigas: "${i.query ?? ''}"`,
+  mcp__discord__history_read: () => 'lendo mensagens antigas',
+  mcp__discord__memory_links_list: (i) => `consultando memória de links: "${i.query ?? ''}"`,
+  mcp__discord__memory_links_read: (i) => `lendo memória de links: "${i.topic ?? ''}"`,
 };
 
 export function describeEvent(event) {
@@ -139,7 +155,22 @@ export const run = runClaude;
 
 export function buildRequest({ mode, sessionId, workDir, extraPrompt, model, effort, maxTurns, runtime, prompt }) {
   prompt = prependRuntimeInfo(prompt, { backend: 'claude', mode, model, effort, maxTurns, runtime });
-  return { args: buildArgs({ mode, sessionId, workDir, extraPrompt, model, effort, maxTurns }), prompt };
+  return { args: buildArgs({ mode, sessionId, workDir, extraPrompt, model, effort, maxTurns, mcpConfigPath: runtime?.mcpConfigPath }), prompt };
+}
+
+// Grava a config MCP enxuta do bot (análogo ao writeMcpConfig do commandcode.js):
+// um único servidor "discord" em loopback, com a URL tokenizada por geração.
+// O arquivo deve viver em pasta temporária apagada ao fim da chamada; com
+// `url` null, remove o arquivo para não sobrar um endereço vencido.
+export function writeClaudeMcpConfig(dir, url) {
+  const file = path.join(dir, 'claude-mcp.json');
+  if (url == null) {
+    fs.rmSync(file, { force: true });
+    return file;
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify({ mcpServers: { discord: { type: 'http', url } } }, null, 2)}\n`, 'utf8');
+  return file;
 }
 
 // Mensagem exata do CLI ao retomar sessão inexistente (verificada em 2026-09-17).

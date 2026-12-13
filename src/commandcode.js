@@ -20,7 +20,7 @@ const MOD = path.join(ROOT, 'commandcode', 'mod.ts');
 // O modelo carrega ferramentas sob demanda via `search_tools`: precisa estar liberada.
 // As mcp__discord__* vêm do servidor MCP do bot (src/mcp-server.js) e só existem
 // quando ele está no ar; o .mcp.json da pasta web (writeMcpConfig) aponta para ele.
-const DISCORD_TOOLS = ['list_servers', 'list_channels', 'history_list', 'history_read'].map((t) => `mcp__discord__${t}`);
+const DISCORD_TOOLS = ['list_servers', 'list_channels', 'history_list', 'history_read', 'memory_links_list', 'memory_links_read'].map((t) => `mcp__discord__${t}`);
 const WEB_TOOLS = ['web_search', 'web_fetch', 'search_tools', ...DISCORD_TOOLS].join(',');
 
 // cwd do modo web: pasta vazia (o CLI põe git status/commits do cwd
@@ -122,6 +122,8 @@ const TOOL_ACTIVITY = {
   mcp__discord__list_channels: () => 'listando canais do Discord',
   mcp__discord__history_list: (i) => `lendo mensagens antigas: "${i.query ?? ''}"`,
   mcp__discord__history_read: () => 'lendo mensagens antigas',
+  mcp__discord__memory_links_list: (i) => `consultando memória de links: "${i.query ?? ''}"`,
+  mcp__discord__memory_links_read: (i) => `lendo memória de links: "${i.topic ?? ''}"`,
 };
 
 export function describeEvent({ type, event }) {

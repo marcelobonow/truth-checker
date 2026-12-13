@@ -23,7 +23,7 @@ test('buildRequest web: allowlist só web, sem skills, sem yolo, com teto de tur
   assert.ok(args.includes('-p'));
   assert.equal(flagValue(args, '--output-format'), 'json');
   assert.ok(args.includes('--skip-onboarding') && args.includes('--trust') && args.includes('--no-auto-update'));
-  assert.equal(modOption(args, 'tools'), 'web_search,web_fetch,search_tools,mcp__discord__list_servers,mcp__discord__list_channels,mcp__discord__history_list,mcp__discord__history_read');
+  assert.equal(modOption(args, 'tools'), 'web_search,web_fetch,search_tools,mcp__discord__list_servers,mcp__discord__list_channels,mcp__discord__history_list,mcp__discord__history_read,mcp__discord__memory_links_list,mcp__discord__memory_links_read');
   assert.ok(args.includes('--no-skills'));
   assert.ok(!args.includes('--yolo'));
   assert.equal(flagValue(args, '--max-turns'), '8');

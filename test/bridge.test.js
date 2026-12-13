@@ -628,6 +628,225 @@ test('buildUserMessage: imagens viram blocos antes do texto, depois da citação
   assert.match(text, /^2\. \(em resposta a Ana: "olha"\) \[imagem na mensagem citada "foto.jpg": Praia.\] \[imagem do link https:\/\/x\/a.png: não foi possível analisar \(HTTP 404\)\] e essa\?$/m);
 });
 
+// ---- feature A: isTransientError / askWithRetry / erro amigável / userPromptBlock ----
+
+import { isTransientError, askWithRetry, GENERIC_ERROR_MESSAGE, formatFriendlyError, userPromptBlock } from '../src/bridge.js';
+
+const errWith = (props, message = 'falhou') => Object.assign(new Error(message), props);
+
+test('isTransientError: AbortError nunca é transitório (nem com código/ texto de rede)', () => {
+  assert.equal(isTransientError(errWith({ name: 'AbortError', code: 503 }, 'ECONNRESET timeout')), false);
+});
+
+test('isTransientError: status numérico em err.code só nos de retry', () => {
+  for (const code of [408, 409, 425, 429, 500, 502, 503, 504]) {
+    assert.equal(isTransientError(errWith({ code })), true, `code ${code}`);
+  }
+  for (const code of [400, 401, 403, 404, 422, 0, 200]) {
+    assert.equal(isTransientError(errWith({ code })), false, `code ${code}`);
+  }
+  assert.equal(isTransientError(errWith({ code: '503' })), true); // string numérica também vale
+});
+
+test('isTransientError: err.response.status transitório', () => {
+  assert.equal(isTransientError(errWith({ response: { status: 429 } })), true);
+  assert.equal(isTransientError(errWith({ response: { status: 503 } })), true);
+  assert.equal(isTransientError(errWith({ response: { status: 404 } })), false);
+  assert.equal(isTransientError(errWith({ response: { status: '502' } })), true);
+  assert.equal(isTransientError(errWith({ code: 400, response: { status: 500 } })), true); // qualquer sinal
+});
+
+test('isTransientError: códigos de rede transitórios em err.code string', () => {
+  for (const code of ['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ECONNREFUSED', 'ENOTFOUND', 'EPIPE']) {
+    assert.equal(isTransientError(errWith({ code })), true, code);
+  }
+  for (const code of ['ENOENT', 'EACCES', 'EINVAL', 'ERR_CONFIG']) {
+    assert.equal(isTransientError(errWith({ code })), false, code);
+  }
+});
+
+test('isTransientError: regex de timeout/rate limit/rede na mensagem e no stderr', () => {
+  const positives = [
+    'claude excedeu o tempo limite de 1000 ms',
+    'request timeout after 30s',
+    'Gateway Timeout: request timed out',
+    'HTTP 429: rate limit exceeded',
+    'Too Many Requests',
+    'service unavailable, try again',
+    'socket hang up',
+    'fetch failed',
+    'getaddrinfo ENOTFOUND api.example.com',
+    'network error while contacting the API',
+    'connection reset by peer',
+    'HTTP 503 from upstream',
+  ];
+  for (const message of positives) {
+    assert.equal(isTransientError(new Error(message)), true, message);
+  }
+  // stderr conta tanto quanto a mensagem (o runner embrulha a saída nele)
+  assert.equal(isTransientError(errWith({ stderr: 'Error: ETIMEDOUT 10.0.0.1:443' }, 'claude saiu com código 1')), true);
+  assert.equal(isTransientError(errWith({ stderr: 'rate limited' }, 'claude saiu com código 1')), true);
+});
+
+test('isTransientError: permanente não é transitório (incl. null/undefined/primitivo)', () => {
+  assert.equal(isTransientError(new Error('config inválida: falta prompt.web')), false);
+  assert.equal(isTransientError(new Error('claude saiu com código 1: No conversation found with session ID: velha')), false);
+  assert.equal(isTransientError(errWith({ code: 400 }, 'HTTP 400 bad request')), false);
+  assert.equal(isTransientError(null), false);
+  assert.equal(isTransientError(undefined), false);
+  assert.equal(isTransientError('ECONNRESET'), false);
+});
+
+const noSleep = async () => {};
+
+test('askWithRetry: falha transitória 1x e depois ok → resultado com attempts=2', async () => {
+  const store = memoryStore();
+  const delays = [];
+  const runner = stubRunner((_opts, n) => {
+    if (n === 1) throw errWith({ code: 503 }, 'service unavailable');
+    return ok('s1');
+  });
+  const res = await askWithRetry({
+    key: 'g', mode: 'web', prompt: 'oi', store, config, runner,
+    maxRetries: 2, retryDelayMs: 42, sleep: async (ms) => { delays.push(ms); },
+  });
+  assert.equal(res.text, 'resposta');
+  assert.equal(res.attempts, 2);
+  assert.equal(runner.calls.length, 2);
+  assert.deepEqual(delays, [42]);
+});
+
+test('askWithRetry: sucesso de primeira → attempts=1, sem espera', async () => {
+  const store = memoryStore();
+  const delays = [];
+  const runner = stubRunner(() => ok('s1'));
+  const res = await askWithRetry({
+    key: 'g', mode: 'web', prompt: 'oi', store, config, runner,
+    retryDelayMs: 10, sleep: async (ms) => { delays.push(ms); },
+  });
+  assert.equal(res.attempts, 1);
+  assert.equal(runner.calls.length, 1);
+  assert.deepEqual(delays, []);
+});
+
+test('askWithRetry: AbortError não retenta, propaga com attempts=1 e não espera', async () => {
+  const store = memoryStore();
+  store.set('g', 's1');
+  const delays = [];
+  const runner = stubRunner(() => { throw errWith({ name: 'AbortError', code: 503 }, 'aborted'); });
+  await assert.rejects(
+    askWithRetry({ key: 'g', mode: 'web', prompt: 'oi', store, config, runner, retryDelayMs: 5, sleep: async (ms) => { delays.push(ms); } }),
+    (e) => e.name === 'AbortError' && e.attempts === 1,
+  );
+  assert.equal(runner.calls.length, 1);
+  assert.deepEqual(delays, []);
+});
+
+test('askWithRetry: erro permanente não retenta', async () => {
+  const store = memoryStore();
+  const delays = [];
+  const runner = stubRunner(() => { throw new Error('config inválida: falta bin'); });
+  await assert.rejects(
+    askWithRetry({ key: 'g', mode: 'web', prompt: 'oi', store, config, runner, sleep: async (ms) => { delays.push(ms); } }),
+    (e) => e.attempts === 1 && /config inválida/.test(e.message),
+  );
+  assert.equal(runner.calls.length, 1);
+  assert.deepEqual(delays, []);
+});
+
+test('askWithRetry: transitório persistente estoura maxRetries e o erro final traz attempts', async () => {
+  const store = memoryStore();
+  const delays = [];
+  const runner = stubRunner(() => { throw errWith({ code: 429 }, 'rate limit'); });
+  await assert.rejects(
+    askWithRetry({
+      key: 'g', mode: 'web', prompt: 'oi', store, config, runner,
+      maxRetries: 2, retryDelayMs: 7, sleep: async (ms) => { delays.push(ms); },
+    }),
+    (e) => e.attempts === 3 && e.code === 429,
+  );
+  assert.equal(runner.calls.length, 3); // 1 + 2 retries
+  assert.deepEqual(delays, [7, 7]);
+});
+
+test('askWithRetry: maxRetries=0 não retenta nem transitório', async () => {
+  const store = memoryStore();
+  const runner = stubRunner(() => { throw errWith({ code: 503 }); });
+  await assert.rejects(
+    askWithRetry({ key: 'g', mode: 'web', prompt: 'oi', store, config, runner, maxRetries: 0, sleep: noSleep }),
+    (e) => e.attempts === 1,
+  );
+  assert.equal(runner.calls.length, 1);
+});
+
+test('askWithRetry: signal já abortado durante a espera vira AbortError e não retenta', async () => {
+  const store = memoryStore();
+  const controller = new AbortController();
+  const runner = stubRunner(() => { throw errWith({ code: 503 }); });
+  // sleep injetado "demorado" que só resolve: ao abortar, não pode virar 2ª tentativa
+  let releaseSleep;
+  const sleepPromise = new Promise((resolve) => { releaseSleep = resolve; });
+  const promise = askWithRetry({
+    key: 'g', mode: 'web', prompt: 'oi', store, config, runner,
+    signal: controller.signal, retryDelayMs: 9999, sleep: () => sleepPromise,
+  });
+  // deixa a 1ª tentativa falhar e entrar na espera
+  await new Promise((r) => setImmediate(r));
+  controller.abort();
+  releaseSleep();
+  await assert.rejects(promise, (e) => e.name === 'AbortError' && e.attempts === 1);
+  assert.equal(runner.calls.length, 1);
+});
+
+test('askWithRetry: sleep padrão respeita o signal (aborta a espera)', async () => {
+  const store = memoryStore();
+  const controller = new AbortController();
+  const runner = stubRunner(() => { throw errWith({ code: 503 }); });
+  const promise = askWithRetry({
+    key: 'g', mode: 'web', prompt: 'oi', store, config, runner,
+    signal: controller.signal, retryDelayMs: 60_000, // sem sleep injetado: o default precisa abortar na hora
+  });
+  await new Promise((r) => setImmediate(r));
+  controller.abort();
+  await assert.rejects(promise, (e) => e.name === 'AbortError' && e.attempts === 1);
+  assert.equal(runner.calls.length, 1);
+});
+
+test('askWithRetry: sessão inválida dentro do askClaude não confunde a contagem de attempts', async () => {
+  const store = memoryStore();
+  store.set('g', 'velha');
+  const runner = stubRunner((opts) => {
+    if (opts.args.includes('--resume')) throw new Error('claude saiu com código 1: No conversation found with session ID: velha');
+    return ok('nova');
+  });
+  const res = await askWithRetry({ key: 'g', mode: 'web', prompt: 'oi', store, config, runner, sleep: noSleep });
+  assert.equal(res.attempts, 1); // askClaude já recuperou a sessão: 1 tentativa lógica
+  assert.equal(runner.calls.length, 2);
+  assert.equal(store.get('g'), 'nova');
+});
+
+test('formatFriendlyError / GENERIC_ERROR_MESSAGE: texto amigável fixo, sem vazar o erro cru', () => {
+  assert.equal(GENERIC_ERROR_MESSAGE, '⚠️ Deu um erro ao gerar a resposta. Tente de novo em instantes; se persistir, avise um admin.');
+  assert.equal(formatFriendlyError(new Error('stack secreta com token')), GENERIC_ERROR_MESSAGE);
+  assert.equal(formatFriendlyError(), GENERIC_ERROR_MESSAGE);
+  assert.equal(formatFriendlyError({ code: 503 }), GENERIC_ERROR_MESSAGE);
+});
+
+test('userPromptBlock: vazio → "", com preferência → bloco com JSON', () => {
+  assert.equal(userPromptBlock(''), '');
+  assert.equal(userPromptBlock('   '), '');
+  assert.equal(userPromptBlock(null), '');
+  assert.equal(userPromptBlock(undefined), '');
+  assert.equal(
+    userPromptBlock('responda sempre em pt-BR'),
+    '[memória do autor — preferência pessoal via /prompt, só para este autor nesta rodada]: "responda sempre em pt-BR"',
+  );
+  assert.equal(
+    userPromptBlock('use "aspas" e\nquebra'),
+    `[memória do autor — preferência pessoal via /prompt, só para este autor nesta rodada]: ${JSON.stringify('use "aspas" e\nquebra')}`,
+  );
+});
+
 test('buildUserMessage: mensagem só com imagem (sem texto) fica só com o bloco', () => {
   const items = [{ content: '', mentionsBot: true, images: [{ source: 'anexo', name: 'a.png', description: 'Gato.' }] }];
   const text = buildUserMessage({ guildName: 'S', channelName: 'c', authorName: 'Bob', items });

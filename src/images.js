@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createBackendMetricHandler } from './monitor-events.js';
+import { safeFetch } from './url-guard.js';
 
 // Imagens que o bot analisa (ver docs/superpowers/specs/2026-09-18-analise-imagem-design.md):
 // só quando quem está na whitelist marca o bot explicitamente, anexadas à
@@ -66,7 +67,7 @@ export function collectImages({ message, reference = null, mentionsBot, isTarget
 
 // Baixa a imagem para `<dir>/<fileName><ext>` (ext pelo Content-Type) e
 // devolve o caminho. Recusa resposta que não é imagem ou corpo acima de maxBytes.
-export async function download({ url }, { dir, fileName, maxBytes, fetchImpl = fetch }) {
+export async function download({ url }, { dir, fileName, maxBytes, fetchImpl = safeFetch }) {
   const res = await fetchImpl(url);
   if (!res.ok) throw new Error(`HTTP ${res.status} ao baixar ${url}`);
   const type = (res.headers.get('content-type') ?? '').split(';')[0].trim();
