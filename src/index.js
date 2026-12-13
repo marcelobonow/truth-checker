@@ -1516,13 +1516,15 @@ function captureForMemory(items) {
   }
 }
 
-// Runner do modelo barato para a destilação diária (sem sessão, modo web).
+// Runner para a destilação diária (sem sessão, modo web), usando o modelo
+// padrão global do /model-default (config.model.web/effort.web, aplicado por
+// applyDefaultModel) — não o modelo de visão nem o /model individual.
 async function memoryRunModel(promptText) {
   const res = await backend.run({
     ...backend.buildRequest({
       mode: 'web', workDir: config.webDir, extraPrompt: '', prompt: promptText,
-      model: config.model?.vision ?? config.model?.web ?? undefined,
-      effort: config.effort?.vision ?? config.effort?.web ?? undefined,
+      model: config.model?.web ?? undefined,
+      effort: config.effort?.web ?? undefined,
       runtime: {},
     }),
     cwd: config.webDir, bin: config.bin, timeoutMs: 120_000,
