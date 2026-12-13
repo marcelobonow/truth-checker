@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createMonitor } from '../src/monitor.js';
+import { createMonitor, MONITOR_RETENTION_MS } from '../src/monitor.js';
 
 // Helpers em horário local: os timestamps cruzam meias-noites locais em
 // qualquer fuso do processo (nada de offsets UTC fixos).
@@ -90,4 +90,49 @@ test('BUG-04: avanços parciais acumulam max_episode_ms por dia do episódio', (
   }
   assert.equal(totalDisconnected, endedAt - startedAt);
   assert.ok(metrics.longestDisconnection.duration_ms <= 24 * 60 * 60 * 1000);
+});
+
+test('pruneOld: apaga dados brutos além de 2 semanas e preserva abertos e agregados', (t) => {
+  const monitor = openMonitor(t);
+  const now = at(20, 12).getTime();
+  const old = now - MONITOR_RETENTION_MS - 24 * 60 * 60 * 1000;
+  const recent = now - 60 * 1000;
+
+  // Amostras: antiga sai, recente fica.
+  monitor.sampleConnection({ sampledAt: old, connected: true, pingMs: 1 });
+  monitor.sampleConnection({ sampledAt: recent, connected: true, pingMs: 2 });
+
+  // Geração antiga sem vínculos sai; com token antigo fica até o token sair.
+  const genOld = monitor.startGeneration({ startedAt: old, backend: 'claude', mode: 'web', model: 'm' });
+  monitor.finishGeneration({ id: genOld, finishedAt: old + 1000, modelSucceeded: true, outcome: 'replied' });
+  const genLinked = monitor.startGeneration({ startedAt: old, backend: 'claude', mode: 'web', model: 'm' });
+  monitor.recordTokenUsage({ generationId: genLinked, sourceKey: 'k', measuredAt: old, model: 'm', inputTokens: 5 });
+  monitor.finishGeneration({ id: genLinked, finishedAt: old + 1000, modelSucceeded: true, outcome: 'replied' });
+  // Geração recente fica.
+  const genRecent = monitor.startGeneration({ startedAt: recent, backend: 'claude', mode: 'web', model: 'm' });
+  monitor.finishGeneration({ id: genRecent, finishedAt: recent + 1000, modelSucceeded: true, outcome: 'replied' });
+
+  // Episódio antigo encerrado sai; o que está aberto (mesmo antigo) fica.
+  const closedEpisode = monitor.startConnectionEpisode({ startedAt: old });
+  monitor.finishConnectionEpisode({ endedAt: old + 5000 });
+  const openEpisode = monitor.startConnectionEpisode({ startedAt: old });
+
+  const result = monitor.pruneOld({ now });
+  assert.ok(result);
+  assert.ok(result.removed.samples >= 1, 'amostra antiga removida');
+  assert.ok(result.removed.generations >= 1, 'geração antiga sem vínculos removida');
+  assert.ok(result.removed.episodes >= 1, 'episódio encerrado antigo removido');
+
+  // Segunda rodada: sem o token antigo segurando a geração vinculada, ela sai;
+  // a recente e o episódio aberto permanecem.
+  const again = monitor.pruneOld({ now });
+  assert.ok(again);
+  assert.equal(monitor.finishConnectionEpisode({ endedAt: now }), true, 'episódio aberto foi preservado');
+
+  // Os agregados diários/horários não são tocados pela limpeza.
+  const metrics = monitor.readMetrics({ now, days: 31 });
+  assert.ok(metrics);
+  const oldDay = metrics.daily.find((row) => row.local_day === localDay(old));
+  assert.ok(oldDay, 'agregado do dia antigo preservado');
+  assert.equal(oldDay.input_tokens_sum, 5);
 });

@@ -1,6 +1,13 @@
 import { DatabaseSync } from 'node:sqlite';
 
 const HOUR_MS = 60 * 60 * 1000;
+
+// Retenção dos dados brutos do monitor (2 semanas): amostras de conexão,
+// gerações, tokens, ferramentas e episódios encerrados além disso são
+// apagados. Os agregados diários/horários (daily_*, hourly_*) ficam — são
+// eles que o /metrics lê — e qualquer registro ainda aberto é preservado.
+export const MONITOR_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 const hourStart = (timestamp) => Math.floor(timestamp / HOUR_MS) * HOUR_MS;
 const known = (value) => value == null ? null : Number(value);
 const timeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'local';
@@ -289,6 +296,17 @@ export function createMonitor(filePath, { onError = console.error } = {}) {
     (generation_id, source_key, model, tool_name, started_at) VALUES (?, ?, ?, ?, ?)`);
   const finishTool = db.prepare(`UPDATE tool_runs SET finished_at = ?, duration_ms = ?, outcome = ?
     WHERE generation_id = ? AND source_key = ? AND finished_at IS NULL`);
+  const pruneSamples = db.prepare('DELETE FROM connection_samples WHERE sampled_at < ?');
+  const pruneOutages = db.prepare('DELETE FROM connection_outages WHERE ended_at IS NOT NULL AND ended_at < ?');
+  const pruneEpisodeDays = db.prepare(`DELETE FROM connection_episode_days
+    WHERE episode_id IN (SELECT id FROM connection_episodes WHERE ended_at IS NOT NULL AND ended_at < ?)`);
+  const pruneEpisodes = db.prepare('DELETE FROM connection_episodes WHERE ended_at IS NOT NULL AND ended_at < ?');
+  const pruneGenerations = db.prepare(`DELETE FROM generations
+    WHERE finished_at IS NOT NULL AND finished_at < ?
+      AND NOT EXISTS (SELECT 1 FROM token_usage WHERE token_usage.generation_id = generations.id)
+      AND NOT EXISTS (SELECT 1 FROM tool_runs WHERE tool_runs.generation_id = generations.id)`);
+  const pruneTokenUsage = db.prepare('DELETE FROM token_usage WHERE measured_at < ?');
+  const pruneToolRuns = db.prepare('DELETE FROM tool_runs WHERE started_at < ? AND finished_at IS NOT NULL');
   const upsertTool = db.prepare(`INSERT INTO hourly_tool_metrics
     (hour_start_ms, backend, model, mode, tool_name, calls_count, completed_count, duration_ms_sum, duration_avg_ms, failures_count)
     VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
@@ -320,6 +338,29 @@ export function createMonitor(filePath, { onError = console.error } = {}) {
     get enabled() { return enabled; },
     sampleConnection({ sampledAt = Date.now(), connected, pingMs = null, heartbeatAt = null }) {
       return guard(() => insertSample.run(sampledAt, Number(Boolean(connected)), pingMs, heartbeatAt));
+    },
+    // Apaga os dados brutos além da retenção (ver MONITOR_RETENTION_MS).
+    // Registros ainda abertos (sem fim) nunca são tocados; o VACUUM só roda
+    // quando algo foi apagado e fora de transação, para devolver o espaço.
+    pruneOld({ now = Date.now(), retentionMs = MONITOR_RETENTION_MS } = {}) {
+      const result = guard(() => transaction(db, () => {
+        const cutoff = now - retentionMs;
+        const removed = {
+          samples: Number(pruneSamples.run(cutoff).changes ?? 0),
+          outages: Number(pruneOutages.run(cutoff).changes ?? 0),
+          episodeDays: Number(pruneEpisodeDays.run(cutoff).changes ?? 0),
+          episodes: Number(pruneEpisodes.run(cutoff).changes ?? 0),
+          toolRuns: Number(pruneToolRuns.run(cutoff).changes ?? 0),
+          tokenUsage: Number(pruneTokenUsage.run(cutoff).changes ?? 0),
+          generations: Number(pruneGenerations.run(cutoff).changes ?? 0),
+        };
+        const total = Object.values(removed).reduce((sum, n) => sum + n, 0);
+        return { cutoff, removed, total };
+      }), null);
+      // VACUUM fora da transação (não pode rodar dentro) e só se apagou algo:
+      // é ele que devolve o espaço das páginas liberadas ao disco.
+      if (result?.total > 0) guard(() => db.exec('VACUUM'));
+      return result;
     },
     startConnectionEpisode({ startedAt = Date.now(), cause = 'gateway_unavailable' } = {}) {
       return guard(() => transaction(db, () => {
@@ -475,7 +516,7 @@ export function createMonitor(filePath, { onError = console.error } = {}) {
 export function createDisabledMonitor() {
   return {
     enabled: false,
-    sampleConnection() {}, startConnectionEpisode() { return false; }, advanceConnectionEpisode() {}, finishConnectionEpisode() { return false; },
+    sampleConnection() {}, pruneOld() { return null; }, startConnectionEpisode() { return false; }, advanceConnectionEpisode() {}, finishConnectionEpisode() { return false; },
     openOutage() {}, closeOutage() {}, closeOpenOutages() {},
     startGeneration() { return null; }, finishGeneration() {}, setGenerationOutcome() {},
     markReplied() {}, recordTokenUsage() {}, startTool() {}, finishTool() {},
