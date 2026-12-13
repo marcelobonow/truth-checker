@@ -5,6 +5,7 @@ const MICROS_PER_USD = 1_000_000;
 const monthFormatter = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit',
 });
+const currentMonth = (now) => monthFormatter.format(now);
 
 export function readQuotaSettings(env) {
   const amount = (key, fallback) => {
@@ -82,24 +83,24 @@ export function createUserQuotaStore(filePath, limits) {
     get(userId, now = Date.now()) {
       const row = select.get(userId);
       if (!row) insert.run(userId);
-      return snapshot(row, monthFormatter.format(now));
+      return snapshot(row, currentMonth(now));
     },
     inspect(userId, now = Date.now()) {
-      return snapshot(select.get(userId), monthFormatter.format(now));
+      return snapshot(select.get(userId), currentMonth(now));
     },
     list(now = Date.now()) {
-      const month = monthFormatter.format(now);
+      const month = currentMonth(now);
       return topUsers.all(month).map((row) => ({ userId: row.user_id, ...snapshot(row, month) }));
     },
-    addUsage(userId, month, costUsd) {
+    addUsage(userId, costUsd, now = Date.now()) {
       if (costUsd === 0) return;
       const cost = Math.max(1, Math.round(costUsd * MICROS_PER_USD));
-      updateUsage.run({ month, cost, userId });
+      updateUsage.run({ month: currentMonth(now), cost, userId });
     },
     // Uso do mês atual definido pelo admin (/uso-set). Sem userId, vale para
     // todos os usuários já cadastrados; devolve quantas linhas mudaram.
     setUsage(userId, usd, now = Date.now()) {
-      const params = { month: monthFormatter.format(now), spent: Math.round(usd * MICROS_PER_USD) };
+      const params = { month: currentMonth(now), spent: Math.round(usd * MICROS_PER_USD) };
       const result = userId ? upsertUsage.run({ ...params, userId }) : updateAllUsage.run(params);
       return Number(result.changes);
     },

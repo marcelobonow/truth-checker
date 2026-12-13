@@ -115,8 +115,11 @@ export function selectContext(history, { channel, author, authorId, authorIds = 
   const usable = history
     .filter((m) => m.content.trim() && !excludeIds.includes(m.id))
     .sort((a, b) => a.timestamp - b.timestamp);
-  const lastOfChannel = usable.slice(-channel);
-  const lastOfAuthors = authorIds.flatMap((id) => usable.filter((m) => m.authorId === id).slice(-author));
+  // slice(-0) devolveria o histórico inteiro; limite 0 (ou negativo) = nada dessa fonte.
+  const lastOfChannel = channel > 0 ? usable.slice(-channel) : [];
+  const lastOfAuthors = author > 0
+    ? authorIds.flatMap((id) => usable.filter((m) => m.authorId === id).slice(-author))
+    : [];
   const chosen = new Map([...lastOfAuthors, ...lastOfChannel].map((m) => [m.id, m]));
   return [...chosen.values()].sort((a, b) => a.timestamp - b.timestamp);
 }

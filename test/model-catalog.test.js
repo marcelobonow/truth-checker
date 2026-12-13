@@ -122,6 +122,23 @@ test('formatAvailableModels: agrupa por grupo e mostra esforços, preços e mens
   assert.equal(formatAvailableModels([]), 'A lista de modelos ainda não foi carregada.');
 });
 
+test('formatAvailableModels: modelo grátis (custo zero) mostra grátis/∞ msgs, sem ∞–∞ nem NaN', () => {
+  const free = [{ id: 'x/y:free', label: 'X Y [free]', group: null, efforts: [], inputCost: 0, outputCost: 0, cacheReadCost: null }];
+  const withBudget = formatAvailableModels(free, { budgetUsd: 1.5 });
+  assert.match(withBudget, /`x\/y:free` · 0,00 \/ 0,00 · grátis \/ ∞ msgs$/);
+  assert.doesNotMatch(withBudget, /∞–∞|NaN/);
+  const noBudget = formatAvailableModels(free, { budgetUsd: 0 });
+  assert.match(noBudget, /grátis \/ ∞ msgs$/);
+  assert.doesNotMatch(noBudget, /NaN/);
+});
+
+test('formatAvailableModels: modelo pago com saldo zero continua mostrando faixa numérica', () => {
+  const paid = [{ id: 'a/b', label: 'A B', group: null, efforts: [], inputCost: 5, outputCost: 25, cacheReadCost: null }];
+  const text = formatAvailableModels(paid, { budgetUsd: 0 });
+  assert.match(text, /`a\/b` · 5,00 \/ 25,00 · ~0–0 msgs$/);
+  assert.doesNotMatch(text, /grátis|NaN|∞/);
+});
+
 test('quotaPrice: entrada, saída e cache (sem cache = preço de entrada); sem preço = null', () => {
   assert.deepEqual(quotaPrice({ inputCost: 0.15, outputCost: 0.6, cacheReadCost: 0.003 }), { input: 0.15, output: 0.6, cacheRead: 0.003 });
   assert.deepEqual(quotaPrice({ inputCost: 5, outputCost: 25, cacheReadCost: null }), { input: 5, output: 25, cacheRead: 5 });

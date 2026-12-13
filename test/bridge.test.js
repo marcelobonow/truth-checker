@@ -321,6 +321,27 @@ test('selectContext: autor com menos mensagens que o limite entra com o que tive
   assert.deepEqual(ctx.map((m) => m.id), ['1', '4', '5']); // 2 últimas do canal (4, 5) + as 2 que 'a' tem (1, 5)
 });
 
+test('selectContext: channel 0 não traz o histórico inteiro, só as do autor (BUG-01)', () => {
+  // 'a' escreve em 3, 6, 9, 12, 15, 18; slice(-0) devolveria as 20 mensagens
+  const history = [];
+  for (let i = 1; i <= 20; i++) history.push(msg(String(i), i % 3 ? 'b' : 'a', i));
+  const ctx = selectContext(history, { channel: 0, author: 5, authorId: 'a', excludeIds: [] });
+  assert.deepEqual(ctx.map((m) => m.id), ['6', '9', '12', '15', '18']); // últimas 5 de 'a', nada do canal
+});
+
+test('selectContext: author 0 não traz todas as do autor, só as do canal (BUG-01)', () => {
+  const history = [];
+  for (let i = 1; i <= 20; i++) history.push(msg(String(i), i % 3 ? 'b' : 'a', i));
+  const ctx = selectContext(history, { channel: 10, author: 0, authorId: 'a', excludeIds: [] });
+  assert.deepEqual(ctx.map((m) => m.id), ['11', '12', '13', '14', '15', '16', '17', '18', '19', '20']); // últimas 10 do canal, nada restrito ao autor
+});
+
+test('selectContext: channel e author 0 devolvem vazio', () => {
+  const history = [msg('1', 'a', 1), msg('2', 'b', 2)];
+  const ctx = selectContext(history, { channel: 0, author: 0, authorId: 'a', excludeIds: [] });
+  assert.deepEqual(ctx, []);
+});
+
 test('askClaude: repassa onEvent ao runner', async () => {
   const store = memoryStore();
   const runner = stubRunner(() => ok('s1'));

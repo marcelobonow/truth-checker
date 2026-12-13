@@ -1362,7 +1362,7 @@ async function processBatch(items, run) {
     const priceOf = (model) => modelPrices.get(String(model ?? requestedModel ?? '').toLowerCase()) ?? null;
     const costUsd = [res, ...analyzedImages].reduce((sum, result) => sum + estimateCostUsd(result, quotaSettings.rates, priceOf), 0);
     try {
-      userQuotaStore.addUsage(userId, quota.month, costUsd);
+      userQuotaStore.addUsage(userId, costUsd);
     } catch (err) {
       logger.error({ err, userId, costUsd }, 'falha ao registrar consumo da cota');
     }

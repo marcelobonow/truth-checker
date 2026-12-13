@@ -18,13 +18,20 @@ export function readAccessToken(file = CREDENTIALS) {
 export async function fetchUsage({ token = readAccessToken(), fetchFn = fetch } = {}) {
   const res = await fetchFn(USAGE_URL, {
     headers: { Authorization: `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20' },
+    signal: AbortSignal.timeout(5_000),
   });
   if (!res.ok) throw new Error(`usage respondeu ${res.status}`);
   return parseUsage(await res.json());
 }
 
 export function parseUsage(data) {
-  return { fiveHour: data.five_hour?.utilization ?? null, sevenDay: data.seven_day?.utilization ?? null };
+  return { fiveHour: data?.five_hour?.utilization ?? null, sevenDay: data?.seven_day?.utilization ?? null };
+}
+
+function numberOrNull(value) {
+  if (value == null) return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
 }
 
 // "49/32%" = quanto já foi usado nas janelas de 5 h e de 7 dias.
@@ -94,7 +101,7 @@ export async function fetchCommandCodeUsage({ apiKey = readCommandCodeApiKey(), 
   const credits = billing.credits ?? {};
   const planId = subscription.data?.planId ?? credits.planId ?? null;
   const monthlyCap = planMonthlyCredits(planId);
-  const monthlyRemaining = Number.isFinite(Number(credits.monthlyCredits)) ? Number(credits.monthlyCredits) : null;
+  const monthlyRemaining = numberOrNull(credits.monthlyCredits);
   const monthlyUsed = monthlyCap == null || monthlyRemaining == null
     ? null
     : Math.max(0, monthlyCap - monthlyRemaining);
@@ -109,15 +116,15 @@ export async function fetchCommandCodeUsage({ apiKey = readCommandCodeApiKey(), 
       remaining: monthlyRemaining,
       resetAt: subscription.data?.currentPeriodEnd ? Date.parse(subscription.data.currentPeriodEnd) : null,
     },
-    monthlyTokens: Number.isFinite(Number(summary.totalTokens)) ? Number(summary.totalTokens) : null,
-    monthlyRequests: Number.isFinite(Number(summary.totalCount)) ? Number(summary.totalCount) : null,
+    monthlyTokens: numberOrNull(summary.totalTokens),
+    monthlyRequests: numberOrNull(summary.totalCount),
   };
   return commandCodeCache;
 }
 
 export function formatCommandCodeUsage(usage) {
   if (!usage) return 'Uso Command Code: indisponível.';
-  const percent = (data) => data && data.cap > 0 && Number.isFinite(Number(data.used))
+  const percent = (data) => data && data.used != null && data.cap > 0 && Number.isFinite(Number(data.used))
     ? `${Math.round((data.used / data.cap) * 100)}%`
     : '?';
   const monthly = usage.monthly;

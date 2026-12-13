@@ -131,7 +131,11 @@ export function formatAvailableModels(models, { budgetUsd = 0 } = {}) {
     }
     const efforts = model.efforts.length > 0 ? ` · ${model.efforts.join(', ')}` : '';
     const range = callCostRange(model);
-    const messages = range ? `~${count(budgetUsd / range.max)}–${count(budgetUsd / range.min)} msgs` : '? msgs';
+    const messages = !range
+      ? '? msgs'
+      : range.max === 0
+        ? 'grátis / ∞ msgs'
+        : `~${count(budgetUsd / range.max)}–${count(budgetUsd / range.min)} msgs`;
     lines.push(`\`${model.id}\`${efforts} · ${usd(model.inputCost)} / ${usd(model.outputCost)} · ${messages}`);
   }
   return lines.join('\n');

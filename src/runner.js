@@ -34,16 +34,23 @@ export function runCli({ prompt, args, cwd, bin, timeoutMs = 600_000, onEvent = 
     signal?.addEventListener('abort', onAbort, { once: true });
 
     let pending = ''; // pedaço de linha ainda incompleto
+    // console.error em vez do logger compartilhado: importá-lo abriria os transports pino (pino-pretty/pino-roll, logs/bot.*.log) em todo import/teste do runner.
+    const dispatch = (line) => {
+      const event = parseLine(line);
+      if (!event) return;
+      try {
+        onEvent(event);
+      } catch (err) {
+        console.error(`onEvent de ${label} lançou exceção (evento ignorado, seguindo): ${err?.message ?? err}`);
+      }
+    };
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (d) => {
       stdout += d;
       pending += d;
       const lines = pending.split('\n');
       pending = lines.pop();
-      for (const line of lines) {
-        const event = parseLine(line);
-        if (event) onEvent(event);
-      }
+      for (const line of lines) dispatch(line);
     });
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (d) => (stderr += d));
@@ -57,6 +64,12 @@ export function runCli({ prompt, args, cwd, bin, timeoutMs = 600_000, onEvent = 
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       if (settled) return;
+      // Última linha sem \n final: entrega a onEvent antes de resolver/rejeitar (RISK-22).
+      if (pending) {
+        const lastLine = pending;
+        pending = '';
+        dispatch(lastLine);
+      }
       if (code !== 0) {
         const partial = resultOnFailure ? tryParse(parseResult, stdout) : null;
         if (partial) return resolve(partial);

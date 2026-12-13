@@ -36,6 +36,46 @@ test('arquivo corrompido é tratado como store vazio', () => {
   assert.equal(createSessionStore(file).get('111'), undefined);
 });
 
+test('arquivo corrompido: carrega vazio, avisa via onError e preserva os restos', () => {
+  const file = tmpFile();
+  fs.writeFileSync(file, '{ not json');
+  const errors = [];
+  const store = createSessionStore(file, { onError: (msg) => errors.push(msg) });
+  assert.equal(store.get('111'), undefined);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /não consegui ler/);
+
+  // O arquivo corrompido foi renomeado para fora do caminho, com conteúdo intacto.
+  assert.equal(fs.existsSync(file), false);
+  const archived = fs.readdirSync(path.dirname(file)).filter((name) => name.includes('.corrupt-'));
+  assert.equal(archived.length, 1);
+  assert.equal(fs.readFileSync(path.join(path.dirname(file), archived[0]), 'utf8'), '{ not json');
+  // E o caminho do arquivo preservado é mencionado na mensagem de erro.
+  assert.match(errors[0], /\.corrupt-\d+/);
+
+  // A próxima gravação não apaga os restos preservados.
+  store.set('111', 'sess-a');
+  assert.equal(fs.readFileSync(path.join(path.dirname(file), archived[0]), 'utf8'), '{ not json');
+  assert.equal(createSessionStore(file, { onError: () => {} }).get('111'), 'sess-a');
+});
+
+test('arquivo inexistente (ENOENT) carrega vazio em silêncio', () => {
+  const errors = [];
+  const store = createSessionStore(tmpFile(), { onError: (msg) => errors.push(msg) });
+  assert.equal(store.get('111'), undefined);
+  assert.deepEqual(errors, []);
+});
+
+test('save bem-sucedido não deixa arquivo .tmp para trás', () => {
+  const file = tmpFile();
+  const store = createSessionStore(file);
+  store.set('111', 'sess-a');
+  store.touch('111', 3, 1000);
+  assert.equal(fs.existsSync(`${file}.tmp`), false);
+  const leftovers = fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith('.tmp'));
+  assert.deepEqual(leftovers, []);
+});
+
 test('falha ao gravar o arquivo não derruba o set: valor fica em memória', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sessions-test-'));
   const store = createSessionStore(dir, { onError: () => {} }); // caminho é um diretório: writeFileSync falha

@@ -310,7 +310,7 @@ export function createMonitor(filePath, { onError = console.error } = {}) {
     eachLocalDaySegment(episode.last_accounted_at, observedAt, (day, duration) => {
       upsertEpisodeDay.run(episode.id, day, zone, duration);
       const episodeDayDuration = getEpisodeDay.get(episode.id, day, zone).duration_ms;
-      upsertDailyConnection.run(day, zone, 0, duration, episodeDayDuration, observedAt - episode.started_at);
+      upsertDailyConnection.run(day, zone, 0, duration, episodeDayDuration, episodeDayDuration);
     });
     db.prepare('UPDATE connection_episodes SET last_accounted_at = ? WHERE id = ? AND ended_at IS NULL').run(observedAt, episode.id);
     return true;

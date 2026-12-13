@@ -34,6 +34,19 @@ export function FormatLine(line) {
   return `[${date}] ${label} ${[msg, context].filter(Boolean).join(' ')}`.trimEnd();
 }
 
+// Lê até `length` bytes a partir de `offset`, repetindo após leituras curtas
+// e parando no fim do arquivo (bytesRead === 0). Devolve só os bytes lidos.
+export function readDelta(fd, offset, length, read = readSync) {
+  const buffer = Buffer.alloc(length);
+  let bytesRead = 0;
+  while (bytesRead < length) {
+    const chunkBytes = read(fd, buffer, bytesRead, length - bytesRead, offset + bytesRead);
+    if (chunkBytes === 0) break;
+    bytesRead += chunkBytes;
+  }
+  return buffer.subarray(0, bytesRead);
+}
+
 function MapPrefix(logFolder, mappedFolder, prefix, tag) {
   const sources = readdirSync(logFolder)
     .filter((file) => file.startsWith(`${prefix}.`) && file.endsWith('.log'))
@@ -60,13 +73,15 @@ function MapPrefix(logFolder, mappedFolder, prefix, tag) {
     if (size === current.offset) continue;
 
     const fd = openSync(source, 'r');
-    const buffer = Buffer.alloc(size - current.offset);
+    let buffer;
     try {
-      readSync(fd, buffer, 0, buffer.length, current.offset);
+      buffer = readDelta(fd, current.offset, size - current.offset);
     } finally {
       closeSync(fd);
     }
-    current.offset = size;
+    // Avança só pelo que foi realmente lido: um truncamento entre o stat e o
+    // read não pode estacionar o offset além do fim do arquivo.
+    current.offset += buffer.length;
 
     const chunk = Buffer.concat([current.carry, buffer]);
     const lastBreak = chunk.lastIndexOf(0x0a);

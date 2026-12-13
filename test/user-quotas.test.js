@@ -10,8 +10,8 @@ test('cadastra como free e soma o consumo por usuário até atingir a cota', (t)
   const store = createUserQuotaStore(':memory:', limits);
   t.after(() => store.close());
   assert.deepEqual(store.get('123', november), { tier: 'free', month: '2026-11', spentUsd: 0, limitUsd: 1 });
-  store.addUsage('123', '2026-11', 0.1);
-  store.addUsage('123', '2026-11', 0.9);
+  store.addUsage('123', 0.1, november);
+  store.addUsage('123', 0.9, november);
   assert.equal(store.get('123', november).spentUsd, 1);
   assert.equal(store.get('456', november).spentUsd, 0);
 });
@@ -20,13 +20,30 @@ test('virada do mês em São Paulo zera o consumo e preserva a categoria', (t) =
   const store = createUserQuotaStore(':memory:', limits);
   t.after(() => store.close());
   store.setTier('123', 'vip');
-  store.addUsage('123', '2026-11', 4);
+  store.addUsage('123', 4, november);
   store.setTier('123', 'premium');
   assert.deepEqual(store.get('123', november), { tier: 'premium', month: '2026-11', spentUsd: 4, limitUsd: 15 });
   assert.deepEqual(store.get('123', december), { tier: 'premium', month: '2026-12', spentUsd: 0, limitUsd: 15 });
-  store.addUsage('123', '2026-12', 0.25);
+  store.addUsage('123', 0.25, december);
   assert.equal(store.get('123', december).spentUsd, 0.25);
   assert.throws(() => store.setTier('123', 'admin'), /CHECK constraint/);
+});
+
+test('addUsage deriva o mês do instante do débito, não do mês capturado antes (BUG-03)', (t) => {
+  const store = createUserQuotaStore(':memory:', limits);
+  t.after(() => store.close());
+  // Assinatura nova: (userId, costUsd, now) — sem parâmetro month.
+  assert.equal(store.addUsage.length, 2);
+  store.get('123', november);
+  store.addUsage('123', 4, november);
+  assert.equal(store.get('123', november).spentUsd, 4);
+  // Geração iniciada em novembro termina depois da virada: o débito usa `now`
+  // de dezembro, então o custo entra no mês novo (não zera o mês novo como o
+  // UPDATE com o mês antigo fazia, nem se soma ao gasto de novembro).
+  store.addUsage('123', 0.25, december);
+  assert.deepEqual(store.get('123', december), { tier: 'free', month: '2026-12', spentUsd: 0.25, limitUsd: 1 });
+  // A linha única passa a ser de dezembro: novembro já não mostra gasto.
+  assert.equal(store.inspect('123', november).spentUsd, 0);
 });
 
 test('prioriza custo do CLI e soma tokens de todas as rodadas na estimativa', () => {
@@ -41,10 +58,10 @@ test('lista até 20 usuários pelo consumo do mês, sem trazer o gasto do mês a
   t.after(() => store.close());
   for (let id = 100; id <= 120; id++) {
     store.get(String(id), december);
-    store.addUsage(String(id), '2026-12', id / 100);
+    store.addUsage(String(id), id / 100, december);
   }
   store.setTier('999', 'premium');
-  store.addUsage('999', '2026-11', 10);
+  store.addUsage('999', 10, november);
   const rows = store.list(december);
   assert.equal(rows.length, 20);
   assert.deepEqual(rows.slice(0, 2).map(({ userId, spentUsd }) => [userId, spentUsd]), [['120', 1.2], ['119', 1.19]]);
@@ -57,7 +74,7 @@ test('consulta sem cadastro e lista de cota renovam na virada do mês', (t) => {
   assert.equal(store.inspect('123', december).tier, 'free');
   assert.deepEqual(store.list(december), []);
   store.setTier('123', 'vip');
-  store.addUsage('123', '2026-11', 2);
+  store.addUsage('123', 2, november);
   assert.deepEqual(store.list(december), [{ userId: '123', tier: 'vip', month: '2026-12', spentUsd: 0, limitUsd: 5 }]);
 });
 
@@ -65,9 +82,9 @@ test('setUsage define o uso do mês de um usuário (cadastrando se preciso) ou d
   const store = createUserQuotaStore(':memory:', limits);
   t.after(() => store.close());
   store.get('1', november);
-  store.addUsage('1', '2026-11', 0.3);
+  store.addUsage('1', 0.3, november);
   store.get('2', december);
-  store.addUsage('2', '2026-12', 0.7);
+  store.addUsage('2', 0.7, december);
   store.setTier('2', 'vip');
 
   assert.equal(store.setUsage('3', 0.25, december), 1);

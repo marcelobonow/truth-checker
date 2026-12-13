@@ -82,3 +82,54 @@ test('runCli: entrega cada linha parseada a onEvent conforme chega', async () =>
   await runCli({ bin: 'x', args: [], prompt: '', cwd: '.', timeoutMs: 1000, parseResult, parseLine, label: 'cc', onEvent: (e) => events.push(e) }, spawnImpl);
   assert.deepEqual(events, [{ a: 1 }, { text: 'fim' }]);
 });
+
+test('runCli: exceção em onEvent não derruba a execução e eventos seguintes ainda chegam', async () => {
+  const spawnImpl = () => fakeProcess({ stdout: '{"a":1}\n{"b":2}\n{"text":"fim"}\n' });
+  const events = [];
+  const errors = [];
+  const originalError = console.error;
+  console.error = (...args) => errors.push(args.join(' '));
+  let res;
+  try {
+    res = await runCli({
+      bin: 'x', args: [], prompt: '', cwd: '.', timeoutMs: 1000, parseResult, parseLine, label: 'cc',
+      onEvent: (e) => {
+        if (e.a === 1) throw new Error('falha do consumidor');
+        events.push(e);
+      },
+    }, spawnImpl);
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(res.text, 'fim');
+  assert.deepEqual(events, [{ b: 2 }, { text: 'fim' }]);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /falha do consumidor/);
+});
+
+test('runCli: sem newline final, a última linha pendente ainda é entregue a onEvent', async () => {
+  const spawnImpl = () => fakeProcess({ stdout: '{"a":1}\n{"text":"fim"}' });
+  const events = [];
+  const res = await runCli({ bin: 'x', args: [], prompt: '', cwd: '.', timeoutMs: 1000, parseResult, parseLine, label: 'cc', onEvent: (e) => events.push(e) }, spawnImpl);
+  assert.deepEqual(events, [{ a: 1 }, { text: 'fim' }]);
+  assert.equal(res.text, 'fim');
+});
+
+test('runCli: exceção em onEvent na linha final sem newline também é contida', async () => {
+  const spawnImpl = () => fakeProcess({ stdout: '{"text":"fim"}' });
+  const errors = [];
+  const originalError = console.error;
+  console.error = (...args) => errors.push(args.join(' '));
+  let res;
+  try {
+    res = await runCli({
+      bin: 'x', args: [], prompt: '', cwd: '.', timeoutMs: 1000, parseResult, parseLine, label: 'cc',
+      onEvent: () => { throw new Error('falha do consumidor'); },
+    }, spawnImpl);
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(res.text, 'fim');
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /falha do consumidor/);
+});
