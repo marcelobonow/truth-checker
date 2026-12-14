@@ -1,6 +1,7 @@
 // Builders de UI do Discord (embeds, botões e select) para as respostas dos
 // comandos (/quota, /status, /metrics, /model-list, /user-model-list,
-// /prompt-list, /tuc-help e /memoria). Nenhum builder lança com entrada
+// /prompt-list, /tuc-help, /memoria e os demais comandos via noticeEmbed).
+// Nenhum builder lança com entrada
 // undefined/null/inválida: texto ausente vira embed mínimo válido e todo
 // texto é truncado nos limites do Discord (título 256, description 4096,
 // valor de field 1024, footer 2048, label/value de select 100).
@@ -300,6 +301,89 @@ export function memoriaEmbed(input = {}) {
       : String(linksCount));
   }
   if (!embed.data.fields?.length) setDescription(embed, 'Nenhuma memória salva.');
+  return embed;
+}
+
+// Embed de aviso/confirmação de um comando: sucesso (verde), erro (vermelho)
+// ou informação (azul). `tone` aceita 'success'/'error'/'warn'/'info' e cai
+// para info. `details` vira fields (chave: valor); strings longas são
+// cortadas nos limites do Discord pelos helpers acima.
+const TONE_COLORS = { success: UI_COLORS.success, error: UI_COLORS.error, warn: UI_COLORS.warn, info: UI_COLORS.info, quota: UI_COLORS.quota };
+
+export function noticeEmbed(input = {}) {
+  const { title, tone, description, details } = asObject(input);
+  const color = TONE_COLORS[tone] ?? UI_COLORS.info;
+  const embed = baseEmbed(textValue(title) || 'Aviso', color);
+  setDescription(embed, textValue(description));
+  if (details && typeof details === 'object' && !Array.isArray(details)) {
+    for (const [key, value] of Object.entries(details)) addField(embed, key, value);
+  }
+  if (!embed.data.description && !embed.data.fields?.length) setDescription(embed, 'Sem detalhes.');
+  return embed;
+}
+
+export function serversEmbed(guilds = []) {
+  const list = asArray(guilds).filter((guild) => guild && typeof guild === 'object');
+  const embed = baseEmbed('Servidores', UI_COLORS.info);
+  if (list.length === 0) {
+    setDescription(embed, 'O bot não está em nenhum servidor.');
+    return embed;
+  }
+  setDescription(embed, list.map((guild) => `• ${textValue(guild.name) || '—'} — \`${guild.id ?? '—'}\``).join('\n'));
+  setFooter(embed, `${list.length} ${list.length === 1 ? 'servidor' : 'servidores'}`);
+  return embed;
+}
+
+export function quotaListEmbed(rows = [], { title = 'Cotas dos usuários' } = {}) {
+  const list = asArray(rows).filter((row) => row && typeof row === 'object');
+  const embed = baseEmbed(textValue(title) || 'Cotas dos usuários', UI_COLORS.quota);
+  if (list.length === 0) {
+    setDescription(embed, 'Nenhum usuário cadastrado.');
+    return embed;
+  }
+  setDescription(embed, list.map((row) => {
+    const user = row.userId != null && String(row.userId) ? `<@${row.userId}>` : '—';
+    const tier = row.isAdmin ? '**Admin**' : `**${textValue(row.tier) || '—'}**`;
+    const spent = formatUsd(row.spentUsd);
+    const limit = row.isAdmin ? 'cota ilimitada' : `de ${formatUsd(row.limitUsd)}`;
+    const free = row.isAdmin ? '' : ` · livre ${formatUsd(Math.max(0, finiteOr(row.limitUsd) - finiteOr(row.spentUsd)))}`;
+    return `- ${user} · ${tier}\n  usado ${spent} ${limit}${free}`;
+  }).join('\n'));
+  setFooter(embed, `${list.length} ${list.length === 1 ? 'usuário' : 'usuários'}`);
+  return embed;
+}
+
+export function idEmbed(input = {}) {
+  const { kind, name, id } = asObject(input);
+  const embed = baseEmbed(kind === 'role' ? 'ID do cargo' : 'ID do usuário', UI_COLORS.info);
+  addField(embed, String(kind === 'role' ? 'Cargo' : 'Usuário'), textValue(name) || '—', { inline: true });
+  addField(embed, 'ID', `\`${textValue(id) || '—'}\``, { inline: true });
+  return embed;
+}
+
+export function settingsSavedEmbed(input = {}) {
+  const { waitMessages, expressiveReactions } = asObject(input);
+  const embed = baseEmbed('Configurações salvas', UI_COLORS.success);
+  addField(embed, 'Esperar mais mensagens', waitMessages ? 'ligado' : 'desligado', { inline: true });
+  addField(embed, 'Reagir com emoji', expressiveReactions ? 'ligado' : 'desligado', { inline: true });
+  return embed;
+}
+
+export function memoryUpdatedEmbed(input = {}) {
+  const { day, analyzed, users, userId } = asObject(input);
+  const embed = baseEmbed('Análise de memória concluída', UI_COLORS.success);
+  if (textValue(userId)) addField(embed, 'Usuário', `<@${userId}>`);
+  addField(embed, 'Dia', textValue(day) || '—', { inline: true });
+  addField(embed, 'Perfis atualizados', String(finiteOr(analyzed)), { inline: true });
+  addField(embed, 'Pessoas capturadas', String(finiteOr(users)), { inline: true });
+  return embed;
+}
+
+export function modelConfirmationEmbed(input = {}) {
+  const { modelName, isDefault } = asObject(input);
+  const embed = baseEmbed(isDefault ? 'Modelo padrão global' : 'Modelo definido', UI_COLORS.success);
+  addField(embed, 'Modelo', `\`${textValue(modelName) || '—'}\``);
+  if (isDefault) setDescription(embed, 'Vale para as próximas respostas em todos os servidores; escolhas individuais continuam valendo.');
   return embed;
 }
 

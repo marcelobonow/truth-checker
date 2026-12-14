@@ -31,7 +31,7 @@ import { createMemoryStore, selectCaptureWindow, captureMessages as storeCapture
 import { createMemoryScope } from './memory-scope.js';
 import { shouldReact, markDone, markError, markCancelled, queuePosition, addExpressiveReaction, createPlaceholder, editPlaceholder, discardPlaceholder } from './feedback.js';
 import { requestedReaction, isLaughyMessage, LAUGH_EMOJI } from './reactions.js';
-import { quotaEmbed, statusEmbed, metricsEmbed, modelListEmbed, userModelListEmbed, promptListEmbed, helpEmbed, memoriaEmbed, stopButtonsRow, threadButtonsRow, modelSelectMenu, threadNameFor } from './ui.js';
+import { quotaEmbed, statusEmbed, metricsEmbed, modelListEmbed, userModelListEmbed, promptListEmbed, helpEmbed, memoriaEmbed, noticeEmbed, serversEmbed, quotaListEmbed, idEmbed, settingsSavedEmbed, memoryUpdatedEmbed, modelConfirmationEmbed, stopButtonsRow, threadButtonsRow, modelSelectMenu, threadNameFor } from './ui.js';
 import { askWithRetry, formatFriendlyError, userPromptBlock } from './bridge.js';
 import { BACKEND, TARGET_USER_IDS, TARGET_ROLE_IDS, FULL_ACCESS_GUILD_IDS, MENTION_ANYONE, MENTIONS_AND_REPLIES_ONLY, BOT_NAME_ALIASES, JUDGE, CONTEXT, SESSION, RESET_ON_START, IMAGES, FILES, MEMORY, REACTIONS } from './settings.js';
 
@@ -694,7 +694,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return;
     }
     logger.info({ autor: interaction.user.displayName, esperar: waitMessages, reacoes: expressiveReactions }, 'configurações salvas');
-    await interaction.reply({ content: `Configurações salvas. Esperar mais mensagens antes de responder: **${waitMessages ? 'ligado' : 'desligado'}**. Bot reagir com emoji: **${expressiveReactions ? 'ligado' : 'desligado'}**.`, ...ephemeral });
+    await interaction.reply({ embeds: [settingsSavedEmbed({ waitMessages, expressiveReactions })], ...ephemeral });
     return;
   }
   if (interaction.isModalSubmit()) {
@@ -717,10 +717,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
       const saved = prompt ? userPromptStore.set(interaction.user.id, prompt) : userPromptStore.clear(interaction.user.id);
       return { saved, changed: saved };
     });
-    await interaction.editReply(!saved ? '⚠️ Não consegui salvar seu prompt.'
-      : !changed ? 'Prompt personalizado mantido.'
-        : prompt ? 'Prompt personalizado salvo. Vale a partir da sua próxima resposta, sem reiniciar a sessão.'
-          : 'Prompt personalizado removido. Vale a partir da sua próxima resposta.');
+    await interaction.editReply(!saved
+      ? { content: '⚠️ Não consegui salvar seu prompt.' }
+      : { embeds: [noticeEmbed({
+        title: !changed ? 'Prompt mantido' : prompt ? 'Prompt salvo' : 'Prompt removido',
+        tone: 'success',
+        description: !changed ? 'Seu prompt personalizado ficou como estava.'
+          : prompt ? 'Vale a partir da sua próxima resposta, sem reiniciar a sessão.'
+            : 'Vale a partir da sua próxima resposta.',
+      })] });
     return;
   }
   if (interaction.isAutocomplete() && (interaction.commandName === 'model' || interaction.commandName === 'model-default')) {
@@ -806,7 +811,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return;
     }
     const saved = reset ? modelStore?.clear(interaction.user.id) : modelStore?.set(interaction.user.id, value);
-    await interaction.reply({ content: saved === false ? '⚠️ Não consegui salvar sua escolha.' : (reset ? 'Voltei ao modelo padrão.' : `Modelo definido: \`${choiceName(entry)}\`.`), ...ephemeral });
+    await interaction.reply(saved === false
+      ? { content: '⚠️ Não consegui salvar sua escolha.', ...ephemeral }
+      : reset
+        ? { embeds: [noticeEmbed({ title: 'Modelo padrão', tone: 'success', description: 'Voltei ao modelo padrão.' })], ...ephemeral }
+        : { embeds: [modelConfirmationEmbed({ modelName: choiceName(entry) })], ...ephemeral });
     return;
   }
   if (!interaction.isChatInputCommand()) return;
@@ -836,14 +845,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
     const user = interaction.options.getUser('usuario');
     const allowedMentions = { parse: [] };
     if (!user) {
-      const lines = userQuotaStore.list()
-        .map((row) => `<@${row.userId}> · ${formatQuota(row, row.userId === ADMIN_USER_ID)}`);
-      const pages = splitMessage(lines.join('\n') || 'Nenhum usuário cadastrado.');
-      await interaction.reply({ content: pages[0], allowedMentions, ...ephemeral });
-      for (const content of pages.slice(1)) await interaction.followUp({ content, allowedMentions, ...ephemeral });
+      const rows = userQuotaStore.list().map((row) => ({ ...row, isAdmin: row.userId === ADMIN_USER_ID }));
+      await interaction.reply({ embeds: [quotaListEmbed(rows)], allowedMentions, ...ephemeral });
       return;
     }
-    await interaction.reply({ content: `<@${user.id}> · ${formatQuota(userQuotaStore.inspect(user.id), user.id === ADMIN_USER_ID)}`, allowedMentions, ...ephemeral });
+    const q = userQuotaStore.inspect(user.id);
+    await interaction.reply({ embeds: [quotaListEmbed([{ userId: user.id, ...q, isAdmin: user.id === ADMIN_USER_ID }], { title: 'Cota do usuário' })], allowedMentions, ...ephemeral });
     return;
   }
   if (interaction.commandName === 'uso-set') {
@@ -864,9 +871,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return;
     }
     logger.info({ adminId: interaction.user.id, userId: user?.id ?? 'todos', usd, alterados: changed }, 'uso da cota alterado');
-    await interaction.editReply(user
-      ? { content: `Uso atualizado. <@${user.id}> · ${formatQuota(userQuotaStore.inspect(user.id), user.id === ADMIN_USER_ID)}`, allowedMentions: { parse: [] } }
-      : `Uso do mês definido em US$ ${usd.toFixed(2).replace('.', ',')} para ${changed} usuários.`);
+    if (user) {
+      const q = userQuotaStore.inspect(user.id);
+      await interaction.editReply({ embeds: [quotaListEmbed([{ userId: user.id, ...q, isAdmin: user.id === ADMIN_USER_ID }], { title: 'Uso atualizado' })], allowedMentions: { parse: [] } });
+    } else {
+      await interaction.editReply({ embeds: [noticeEmbed({
+        title: 'Uso atualizado', tone: 'success',
+        description: `Uso do mês definido em US$ ${usd.toFixed(2).replace('.', ',')} para ${changed} ${changed === 1 ? 'usuário' : 'usuários'}.`,
+      })] });
+    }
     return;
   }
   if (interaction.commandName === 'status-set') {
@@ -888,7 +901,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
       await interaction.editReply('Não consegui salvar a categoria de cota.');
       return;
     }
-    await interaction.editReply({ content: `Categoria atualizada. <@${user.id}> · ${formatQuota(userQuotaStore.inspect(user.id))}`, allowedMentions: { parse: [] } });
+    const updated = userQuotaStore.inspect(user.id);
+    await interaction.editReply({ embeds: [quotaListEmbed([{ userId: user.id, ...updated }], { title: 'Categoria atualizada' })], allowedMentions: { parse: [] } });
     return;
   }
   if (interaction.commandName === 'model-default') {
@@ -907,7 +921,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
     applyDefaultModel(entry);
     logger.info({ adminId: interaction.user.id, backend: backend.name, modelo: choiceName(entry) }, 'modelo padrão global alterado');
-    await interaction.reply({ content: `Modelo padrão global definido: \`${choiceName(entry)}\`. Vale para as próximas respostas em todos os servidores; escolhas individuais continuam valendo.`, ...ephemeral });
+    await interaction.reply({ embeds: [modelConfirmationEmbed({ modelName: choiceName(entry), isDefault: true })], ...ephemeral });
     return;
   }
   if (interaction.commandName === 'servidores' || interaction.commandName === 'sair') {
@@ -917,23 +931,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
     if (interaction.commandName === 'servidores') {
       const guilds = [...client.guilds.cache.values()].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
-      if (guilds.length === 0) {
-        await interaction.reply({ content: 'O bot não está em nenhum servidor.', ...ephemeral });
-        return;
-      }
-      const pages = [];
-      let page = `Servidores em que o bot está (${guilds.length}):`;
-      for (const guild of guilds) {
-        const line = `\n• ${guild.name} — \`${guild.id}\``;
-        if (page.length + line.length > 1900) {
-          pages.push(page);
-          page = '';
-        }
-        page += line;
-      }
-      pages.push(page);
-      await interaction.reply({ content: pages[0], ...ephemeral });
-      for (const content of pages.slice(1)) await interaction.followUp({ content, ...ephemeral });
+      await interaction.reply({ embeds: [serversEmbed(guilds)], ...ephemeral });
       return;
     }
 
@@ -946,11 +944,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
     await interaction.deferReply(ephemeral);
     try {
       await guild.leave();
-      await interaction.editReply(`O bot saiu de **${guild.name}** (\`${guild.id}\`).`);
+      await interaction.editReply({ embeds: [noticeEmbed({ title: 'Bot removido', tone: 'success', description: `O bot saiu de **${guild.name}** (\`${guild.id}\`).` })] });
       logger.info({ guildId: guild.id, guildName: guild.name, adminId: interaction.user.id }, 'bot removido do servidor');
     } catch (err) {
       logger.warn({ err, guildId: guild.id, guildName: guild.name }, 'não foi possível sair do servidor');
-      await interaction.editReply(`Não consegui sair de **${guild.name}**: ${err.message}`);
+      await interaction.editReply({ embeds: [noticeEmbed({ title: 'Não consegui sair', tone: 'error', description: `Não consegui sair de **${guild.name}**. Tente de novo em instantes.` })] });
     }
     return;
   }
@@ -968,10 +966,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
       await interaction.reply({ content: 'Informe exatamente uma opção: `usuario` ou `cargo`.', ...ephemeral });
       return;
     }
-    const result = user
-      ? `ID do usuário ${user.username}: \`${user.id}\``
-      : `ID do cargo ${role.name}: \`${role.id}\``;
-    await interaction.reply({ content: result, ...ephemeral });
+    await interaction.reply({
+      embeds: [idEmbed(user
+        ? { kind: 'user', name: user.username, id: user.id }
+        : { kind: 'role', name: role.name, id: role.id })],
+      ...ephemeral,
+    });
     return;
   }
   const mode = resolveMode({ guildId: interaction.guildId, authorId: interaction.user.id }, config);
@@ -1006,7 +1006,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     await interaction.deferReply(ephemeral);
     const metrics = monitor.readMetrics({ hours: 24, days: 7 });
     if (!metrics) {
-      await interaction.editReply('Métricas indisponíveis no momento.');
+      await interaction.editReply({ embeds: [metricsEmbed()] });
       return;
     }
     const connection = metrics.connection
@@ -1058,7 +1058,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       store.clear(key);
       clearContextMarkers(key);
       logger.info({ canal: where }, 'sessão reiniciada');
-      await interaction.editReply('Sessão reiniciada.');
+      await interaction.editReply({ embeds: [noticeEmbed({ title: 'Sessão reiniciada', tone: 'success', description: 'A sessão deste servidor (ou da conversa privada) foi reiniciada.' })] });
     }).catch((err) => logger.error({ err }, 'falha no reset'));
     return;
   }
@@ -1073,9 +1073,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
     const position = queuePosition({ queueSize: queue.size(), batcherSize: batcher.size(), isRunning: inflight.isLocked(`${interaction.channelId}:${authorId}`) });
     const cancelled = cancelGenerationFor(`${interaction.channelId}:${authorId}`, authorId);
     await interaction.reply({
-      content: cancelled
-        ? `🛑 Geração cancelada${position ? ` (estava ${position})` : ''}.`
-        : 'Não há geração sua em andamento neste canal.',
+      embeds: [noticeEmbed(cancelled
+        ? { title: 'Geração cancelada', tone: 'error', description: `🛑 Geração cancelada${position ? ` (estava ${position})` : ''}.` }
+        : { title: 'Nada para parar', tone: 'info', description: 'Não há geração sua em andamento neste canal.' })],
       ...ephemeral,
     });
     return;
@@ -1109,14 +1109,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (sub === 'apagar') {
       memoryStore.deleteProfile(interaction.user.id);
       userPromptStore.clear(interaction.user.id);
-      await interaction.reply({ content: 'Sua memória foi apagada. As mensagens no Discord continuam lá.', ...ephemeral });
+      await interaction.reply({ embeds: [noticeEmbed({ title: 'Memória apagada', tone: 'success', description: 'Sua memória foi apagada. As mensagens no Discord continuam lá.' })], ...ephemeral });
       return;
     }
     if (sub === 'esquecer-usuario') {
       if (!isAdmin) { await interaction.reply({ content: 'Sem permissão.', ...ephemeral }); return; }
       const target = interaction.options.getUser('usuario', true);
       memoryStore.deleteProfile(target.id);
-      await interaction.reply({ content: `Memória de <@${target.id}> apagada.`, allowedMentions: { parse: [] }, ...ephemeral });
+      await interaction.reply({ embeds: [noticeEmbed({ title: 'Memória apagada', tone: 'success', description: `Memória de <@${target.id}> apagada.`, details: { Usuário: `<@${target.id}>` } })], allowedMentions: { parse: [] }, ...ephemeral });
       return;
     }
     if (sub === 'listar') {
@@ -1136,7 +1136,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       await interaction.deferReply(ephemeral);
       try {
         const result = await runMemoryAnalysis(dia);
-        await interaction.editReply(`Análise de ${dia} concluída: ${result.analyzed} perfil(is) atualizado(s) de ${result.users} pessoa(s) capturada(s).`);
+        await interaction.editReply({ embeds: [memoryUpdatedEmbed({ day: dia, analyzed: result.analyzed, users: result.users })] });
       } catch (err) {
         logger.error({ err, dia }, 'falha na análise manual de memória');
         await interaction.editReply('Não consegui rodar a análise agora. Tente de novo em instantes.');
@@ -1167,7 +1167,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return;
     }
     logger.info({ canal: where, autor: who, modelo: reset ? DEFAULT_MODEL_CHOICE : choiceName(entry) }, 'modelo escolhido');
-    await interaction.reply({ content: reset ? 'Voltei ao modelo padrão.' : `Modelo definido: \`${choiceName(entry)}\`.`, ...ephemeral });
+    await interaction.reply(reset
+      ? { embeds: [noticeEmbed({ title: 'Modelo padrão', tone: 'success', description: 'Voltei ao modelo padrão.' })], ...ephemeral }
+      : { embeds: [modelConfirmationEmbed({ modelName: choiceName(entry) })], ...ephemeral });
     return;
   }
 
@@ -1961,20 +1963,6 @@ function formatDuration(milliseconds) {
 
 function formatAggregate(value, records) {
   return records > 0 ? String(value) : '—';
-}
-
-const quotaCurrency = new Intl.NumberFormat('pt-BR', {
-  style: 'currency', currency: 'USD', maximumFractionDigits: 6,
-});
-const quotaPercent = new Intl.NumberFormat('pt-BR', {
-  style: 'percent', maximumFractionDigits: 2,
-});
-
-function formatQuota({ tier, spentUsd, limitUsd }, isAdmin = false) {
-  if (isAdmin) return `**Admin** · usado ${quotaCurrency.format(spentUsd)} no mês · cota ilimitada`;
-  const remainingUsd = Math.max(0, limitUsd - spentUsd);
-  const usedPercent = quotaPercent.format(spentUsd / limitUsd);
-  return `**${tier}** · usado ${quotaCurrency.format(spentUsd)} de ${quotaCurrency.format(limitUsd)} (${usedPercent} da cota mensal) · livre ${quotaCurrency.format(remainingUsd)}`;
 }
 
 function paginateMetrics(lines) {

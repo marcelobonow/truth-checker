@@ -11,12 +11,19 @@ import {
   UI_COLORS,
   cancelButton,
   helpEmbed,
+  idEmbed,
   memoriaEmbed,
+  memoryUpdatedEmbed,
   metricsEmbed,
+  modelConfirmationEmbed,
   modelListEmbed,
   modelSelectMenu,
+  noticeEmbed,
   promptListEmbed,
   quotaEmbed,
+  quotaListEmbed,
+  serversEmbed,
+  settingsSavedEmbed,
   splitEmbedDescription,
   statusEmbed,
   stopButtonsRow,
@@ -168,6 +175,84 @@ test('memoriaEmbed omite campos vazios e cai no texto quando nada está salvo', 
 
   const vazio = assertValidEmbed(memoriaEmbed(), 'Memória');
   assert.equal(vazio.description, 'Nenhuma memória salva.');
+});
+
+test('noticeEmbed: tons, descrição, detalhes e fallback mínimo', () => {
+  const ok = assertValidEmbed(noticeEmbed({
+    title: 'Sessão reiniciada', tone: 'success', description: 'Pronto.', details: { Canal: 'geral' },
+  }), 'Sessão reiniciada');
+  assert.equal(ok.color, UI_COLORS.success);
+  assert.equal(ok.description, 'Pronto.');
+  assert.equal(fieldByName(ok, 'Canal').value, 'geral');
+
+  assert.equal(assertValidEmbed(noticeEmbed({ title: 'Falha', tone: 'error' }), 'Falha').color, UI_COLORS.error);
+  assert.equal(assertValidEmbed(noticeEmbed({ title: 'Aviso', tone: 'warn' }), 'Aviso').color, UI_COLORS.warn);
+  assert.equal(assertValidEmbed(noticeEmbed({ title: 'Info', tone: 'tom-inventado' }), 'Info').color, UI_COLORS.info);
+
+  const vazio = assertValidEmbed(noticeEmbed(), 'Aviso');
+  assert.equal(vazio.description, 'Sem detalhes.');
+  assertValidEmbed(noticeEmbed(null), 'Aviso');
+  assertValidEmbed(noticeEmbed({ title: GIANT, tone: GIANT, description: GIANT, details: { [GIANT]: GIANT } }), GIANT.slice(0, 253) + '...');
+});
+
+test('quotaListEmbed: lista, admin ilimitado, usuário único e vazio', () => {
+  const json = assertValidEmbed(quotaListEmbed([
+    { userId: '1', tier: 'free', spentUsd: 0.5, limitUsd: 1, isAdmin: false },
+    { userId: '2', tier: 'vip', spentUsd: 2, limitUsd: 5, isAdmin: true },
+  ]), 'Cotas dos usuários');
+  assert.match(json.description, /<@1> · \*\*free\*\*/);
+  assert.match(json.description, /usado US\$\s0,50 de US\$\s1,00 · livre US\$\s0,50/);
+  assert.match(json.description, /<@2> · \*\*Admin\*\*/);
+  assert.match(json.description, /cota ilimitada/);
+  assert.equal(json.footer.text, '2 usuários');
+
+  const single = assertValidEmbed(quotaListEmbed(
+    [{ userId: '9', tier: 'premium', spentUsd: 3, limitUsd: 15 }],
+    { title: 'Cota do usuário' },
+  ), 'Cota do usuário');
+  assert.equal(single.footer.text, '1 usuário');
+
+  const vazio = assertValidEmbed(quotaListEmbed([]), 'Cotas dos usuários');
+  assert.equal(vazio.description, 'Nenhum usuário cadastrado.');
+  assertValidEmbed(quotaListEmbed(null), 'Cotas dos usuários');
+  assertValidEmbed(quotaListEmbed([{ userId: GIANT, tier: GIANT, spentUsd: GIANT, limitUsd: null }], { title: GIANT }), GIANT.slice(0, 253) + '...');
+});
+
+test('serversEmbed, idEmbed, settingsSavedEmbed, memoryUpdatedEmbed e modelConfirmationEmbed', () => {
+  const servers = assertValidEmbed(serversEmbed([
+    { name: 'Servidor A', id: '111' }, { name: 'Servidor B', id: '222' },
+  ]), 'Servidores');
+  assert.equal(servers.description, '• Servidor A — `111`\n• Servidor B — `222`');
+  assert.equal(servers.footer.text, '2 servidores');
+  assert.equal(assertValidEmbed(serversEmbed([]), 'Servidores').description, 'O bot não está em nenhum servidor.');
+  assertValidEmbed(serversEmbed(null), 'Servidores');
+  assertValidEmbed(serversEmbed([{ name: GIANT, id: GIANT }]), 'Servidores');
+
+  const userId = assertValidEmbed(idEmbed({ kind: 'user', name: 'fulano', id: '42' }), 'ID do usuário');
+  assert.equal(fieldByName(userId, 'Usuário').value, 'fulano');
+  assert.equal(fieldByName(userId, 'ID').value, '`42`');
+  const roleId = assertValidEmbed(idEmbed({ kind: 'role', name: 'VIP', id: '7' }), 'ID do cargo');
+  assert.equal(fieldByName(roleId, 'Cargo').value, 'VIP');
+  assertValidEmbed(idEmbed(), 'ID do usuário');
+  assertValidEmbed(idEmbed({ kind: GIANT, name: GIANT, id: GIANT }), 'ID do usuário');
+
+  const settings = assertValidEmbed(settingsSavedEmbed({ waitMessages: true, expressiveReactions: false }), 'Configurações salvas');
+  assert.equal(fieldByName(settings, 'Esperar mais mensagens').value, 'ligado');
+  assert.equal(fieldByName(settings, 'Reagir com emoji').value, 'desligado');
+  assertValidEmbed(settingsSavedEmbed(null), 'Configurações salvas');
+
+  const memory = assertValidEmbed(memoryUpdatedEmbed({ day: '2026-12-13', analyzed: 4, users: 9 }), 'Análise de memória concluída');
+  assert.equal(fieldByName(memory, 'Dia').value, '2026-12-13');
+  assert.equal(fieldByName(memory, 'Perfis atualizados').value, '4');
+  assert.equal(fieldByName(memory, 'Pessoas capturadas').value, '9');
+  assertValidEmbed(memoryUpdatedEmbed({ userId: '5', day: GIANT, analyzed: GIANT, users: null }), 'Análise de memória concluída');
+
+  const model = assertValidEmbed(modelConfirmationEmbed({ modelName: 'gpt-x' }), 'Modelo definido');
+  assert.equal(fieldByName(model, 'Modelo').value, '`gpt-x`');
+  const def = assertValidEmbed(modelConfirmationEmbed({ modelName: 'gpt-y', isDefault: true }), 'Modelo padrão global');
+  assert.match(def.description, /todos os servidores/);
+  assertValidEmbed(modelConfirmationEmbed(null), 'Modelo definido');
+  assertValidEmbed(modelConfirmationEmbed({ modelName: GIANT, isDefault: true }), 'Modelo padrão global');
 });
 
 test('stopButtonsRow e cancelButton montam o botão de parar', () => {
