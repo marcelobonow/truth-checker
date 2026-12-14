@@ -11,6 +11,9 @@ import {
   createPlaceholder,
   editPlaceholder,
   discardPlaceholder,
+  activityStatus,
+  progressText,
+  createProgressReporter,
 } from '../src/feedback.js';
 
 // Mock mínimo no formato do discord.js: message.react(emoji),
@@ -240,6 +243,103 @@ test('createPlaceholder/editPlaceholder/discardPlaceholder nunca lançam e respe
   assert.equal(await editPlaceholder(broken, {}), false);
   await assert.doesNotReject(discardPlaceholder(broken));
   await assert.doesNotReject(discardPlaceholder(null));
+});
+
+test('activityStatus: traduz ferramenta em frase humana resumida, sem detalhe técnico', () => {
+  assert.equal(activityStatus('procurando na web: "node 24 lts"'), 'Estou procurando na internet sobre “node 24 lts”');
+  assert.equal(activityStatus('pesquisando na web: "preço do dólar"'), 'Estou procurando na internet sobre “preço do dólar”');
+  assert.equal(activityStatus('pesquisando na web'), 'Estou procurando na internet');
+  assert.equal(activityStatus('lendo página: https://www.nodejs.org/docs'), 'Estou lendo nodejs.org');
+  assert.equal(activityStatus('lendo página: não é url'), 'Estou lendo uma página da internet');
+  assert.equal(activityStatus('executando comando: npm test'), 'Estou executando um comando');
+  assert.equal(activityStatus('lendo arquivo: C:/x/a.js'), 'Estou lendo um arquivo');
+  assert.equal(activityStatus('editando arquivo: C:/x/a.js'), 'Estou editando um arquivo');
+  assert.equal(activityStatus('gerando resposta'), 'Estou escrevendo a resposta');
+  assert.equal(activityStatus('lendo mensagens antigas: "deploy"'), 'Estou procurando nas mensagens antigas');
+  assert.equal(activityStatus('consultando memória de links: "node"'), 'Estou consultando minha memória de links');
+  assert.equal(activityStatus('listando servidores do Discord'), 'Estou olhando os servidores do Discord');
+  assert.equal(activityStatus('usando discord/history_list'), 'Estou procurando nas mensagens antigas');
+  assert.equal(activityStatus('usando ferramenta web_search'), 'Estou procurando na internet');
+  assert.equal(activityStatus('usando ferramenta Glob'), 'Estou usando uma ferramenta');
+  assert.equal(activityStatus('ferramenta negada: monitor_command'), 'Uma ferramenta foi negada; estou seguindo sem ela');
+  assert.equal(activityStatus('limite de uso: rejected (five_hour)'), 'Encontrei um limite de uso; estou aguardando um pouco');
+  assert.equal(activityStatus(''), null);
+  assert.equal(activityStatus(null), null);
+  assert.equal(activityStatus('   '), null);
+});
+
+test('activityStatus: consulta longa é cortada sem vazar pontuação duplicada', () => {
+  const long = 'x'.repeat(200);
+  const status = activityStatus(`procurando na web: "${long}"`);
+  assert.match(status, /^Estou procurando na internet sobre “x+…”$/);
+  assert.ok(status.length < 130);
+});
+
+test('progressText: ⏳ + status em uma linha, sem reticência duplicada', () => {
+  assert.equal(progressText(''), '⏳');
+  assert.equal(progressText(null), '⏳');
+  assert.equal(progressText('Estou procurando na internet'), '⏳ Estou procurando na internet…');
+  assert.equal(progressText('Estou lendo nodejs.org…'), '⏳ Estou lendo nodejs.org…');
+  assert.equal(progressText('Estou lendo nodejs.org...'), '⏳ Estou lendo nodejs.org…');
+});
+
+test('createProgressReporter: edita o placeholder com o botão Parar e ignora texto repetido', async () => {
+  const row = { type: 1, components: [] };
+  const edits = [];
+  const placeholder = { edit: async (payload) => { edits.push(payload); } };
+  const reporter = createProgressReporter(placeholder, { components: [row], minIntervalMs: 0 });
+  await reporter.reportActivity('procurando na web: "node 24 lts"');
+  await reporter.reportActivity('procurando na web: "node 24 lts"');
+  assert.deepEqual(edits, [{ content: '⏳ Estou procurando na internet sobre “node 24 lts”…', allowedMentions: { parse: [] }, components: [row] }]);
+  await reporter.reportStatus('Estou analisando a imagem');
+  assert.equal(edits.length, 2);
+  assert.equal(edits[1].content, '⏳ Estou analisando a imagem…');
+});
+
+test('createProgressReporter: rajada dentro do intervalo vira só a última edição no flush', async () => {
+  const edits = [];
+  let t = 1000;
+  const placeholder = { edit: async (payload) => { edits.push(payload); } };
+  const reporter = createProgressReporter(placeholder, { minIntervalMs: 60_000, now: () => t });
+  await reporter.reportStatus('Estou lendo um arquivo');
+  t += 1;
+  await reporter.reportStatus('Estou editando um arquivo');
+  t += 1;
+  await reporter.reportStatus('Estou escrevendo a resposta');
+  assert.equal(edits.length, 1);
+  await reporter.flush();
+  assert.equal(edits.length, 2);
+  assert.equal(edits[1].content, '⏳ Estou escrevendo a resposta…');
+});
+
+test('createProgressReporter: sem placeholder ou com edição falhando, fica mudo sem lançar', async () => {
+  const absent = createProgressReporter(null);
+  await assert.doesNotReject(absent.reportStatus('Estou lendo um arquivo'));
+  await assert.doesNotReject(absent.reportActivity('gerando resposta'));
+  assert.equal(absent.dead, true);
+
+  let calls = 0;
+  const broken = { edit: async () => { calls += 1; throw new Error('Unknown Message'); } };
+  const reporter = createProgressReporter(broken, { minIntervalMs: 0 });
+  await assert.doesNotReject(reporter.reportStatus('Estou lendo um arquivo'));
+  assert.equal(reporter.dead, true);
+  await reporter.reportStatus('Estou editando um arquivo');
+  assert.equal(calls, 1); // aposentou após a 1ª falha: não martela a API
+});
+
+test('createProgressReporter stop(): cancela o status agendado (nada vaza após a resposta)', async () => {
+  const edits = [];
+  let t = 5000;
+  const placeholder = { edit: async (payload) => { edits.push(payload); } };
+  const reporter = createProgressReporter(placeholder, { minIntervalMs: 60_000, now: () => t });
+  await reporter.reportStatus('Estou lendo um arquivo');
+  t += 1;
+  await reporter.reportStatus('Estou escrevendo a resposta'); // fica agendado
+  await reporter.stop();
+  assert.equal(reporter.dead, true);
+  assert.equal(edits.length, 1);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(edits.length, 1); // o agendado nunca editou a mensagem final
 });
 
 test('queuePosition: textos pt-BR curtos por estado', () => {

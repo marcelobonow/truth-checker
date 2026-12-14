@@ -1,6 +1,9 @@
 // Feedback na conversa (feature A): o bot manda uma mensagem ⏳ (placeholder
 // editável) quando o lote entra em geração e edita ESSA mensagem com a
-// resposta; na mensagem do usuário fica só a reação de desfecho (✅/⚠️/🛑),
+// resposta; enquanto gera, um narrador (createProgressReporter) edita o ⏳
+// com frases humanas do que está fazendo, via humanizeActivity sobre a
+// atividade que o backend já descreve para o log; na mensagem do usuário
+// fica só a reação de desfecho (✅/⚠️/🛑),
 // para a pessoa saber que o bot respondeu mesmo sem mensagem nova no canal
 // (a resposta editada não gera notificação). Tudo aqui é best-effort: falha
 // nunca pode derrubar nem atrasar o processamento do lote — por isso nenhum
@@ -152,6 +155,173 @@ export async function discardPlaceholder(placeholder) {
   try {
     await placeholder?.delete?.();
   } catch { /* best-effort */ }
+}
+
+// Narração de progresso no ⏳: o backend já traduz cada evento do stream
+// numa frase de log via describeEvent (ex.: procurando na web: "…"). Aqui
+// essa frase vira status humano e resumido para a pessoa acompanhar o que
+// o bot está fazendo enquanto gera — sem nomes de ferramenta, comandos,
+// caminhos de arquivo ou URLs completas (só o domínio, quando ajuda).
+function shortDetail(text, max = 80) {
+  const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (!clean || clean === 'undefined' || clean === 'null') return '';
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+function siteOf(url) {
+  try {
+    return new URL(String(url)).hostname.replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
+const MCP_STATUS = {
+  history_list: 'Estou procurando nas mensagens antigas',
+  history_read: 'Estou lendo mensagens antigas',
+  list_servers: 'Estou olhando os servidores do Discord',
+  list_channels: 'Estou olhando os canais do Discord',
+  memory_links_list: 'Estou consultando minha memória de links',
+  memory_links_read: 'Estou consultando minha memória de links',
+};
+
+// Traduz a frase de atividade do backend (describeEvent) para o status
+// mostrado no ⏳. Entrada desconhecida ou vazia vira null (nada a narrar).
+export function activityStatus(activity) {
+  const text = String(activity ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  let m;
+  if (text === 'gerando resposta') return 'Estou escrevendo a resposta';
+  if (text.startsWith('limite de uso')) return 'Encontrei um limite de uso; estou aguardando um pouco';
+  if (text.startsWith('ferramenta negada')) return 'Uma ferramenta foi negada; estou seguindo sem ela';
+  if ((m = text.match(/^procurando na web:\s*"(.*)"$/)) || (m = text.match(/^pesquisando na web:\s*"(.*)"$/))) {
+    const query = shortDetail(m[1]);
+    return query ? `Estou procurando na internet sobre “${query}”` : 'Estou procurando na internet';
+  }
+  if (/^pesquisando na web$/.test(text)) return 'Estou procurando na internet';
+  if ((m = text.match(/^lendo página:\s*(.+)$/))) {
+    const site = siteOf(m[1]);
+    return site ? `Estou lendo ${site}` : 'Estou lendo uma página da internet';
+  }
+  if (text.startsWith('executando comando')) return 'Estou executando um comando';
+  if (text.startsWith('lendo arquivo')) return 'Estou lendo um arquivo';
+  if (text.startsWith('editando arquivo')) return 'Estou editando um arquivo';
+  if (text.startsWith('consultando memória de links') || text.startsWith('lendo memória de links')) return 'Estou consultando minha memória de links';
+  if (/^lendo mensagens antigas/.test(text) || /^procurando nas mensagens antigas/.test(text)) return 'Estou procurando nas mensagens antigas';
+  if (text.startsWith('listando servidores')) return 'Estou olhando os servidores do Discord';
+  if (text.startsWith('listando canais')) return 'Estou olhando os canais do Discord';
+  // Chamada MCP genérica (codex: "usando discord/history_list"; demais
+  // backends usam "usando ferramenta X"): o sufixo diz a ferramenta real,
+  // o resto não vira status — nada de nome de ferramenta na conversa.
+  if ((m = text.match(/^usando (?:ferramenta\s+)?(?:[\w-]+\/)?(\S+)$/))) {
+    const tool = m[1].replace(/^mcp__discord__/, '');
+    if (MCP_STATUS[tool]) return MCP_STATUS[tool];
+    if (tool === 'web_search' || tool === 'WebSearch') return 'Estou procurando na internet';
+    if (tool === 'web_fetch' || tool === 'WebFetch') return 'Estou lendo uma página da internet';
+  }
+  if (text.startsWith('usando ferramenta') || text.startsWith('usando ')) return 'Estou usando uma ferramenta';
+  return null;
+}
+
+// Texto do ⏳ durante a geração: ampulheta + status em uma linha curta.
+export function progressText(status) {
+  const clean = String(status ?? '').replace(/\s+/g, ' ').trim().replace(/[….]+$/, '');
+  if (!clean) return FEEDBACK_EMOJIS.placeholder;
+  const short = clean.length > 180 ? `${clean.slice(0, 179)}…` : clean;
+  return `${FEEDBACK_EMOJIS.placeholder} ${short}…`;
+}
+
+// Narrador do placeholder: edita o ⏳ com o status atual conforme o bot
+// trabalha (reportActivity a partir do describeEvent, reportStatus para
+// etapas fora do stream, como analisar uma imagem), com throttle para não
+// martelar a API do Discord em rajadas de eventos, deduplicação de texto
+// repetido e serialização das edições. Mantém `components` (botão Parar)
+// em toda edição. Best-effort como o resto do arquivo: placeholder
+// ausente, edição que falha ou texto repetido nunca lançam — na primeira
+// falha o narrador se aposenta em silêncio e a resposta final segue o
+// fluxo normal.
+export function createProgressReporter(placeholder, { components, minIntervalMs = 1_500, now = Date.now } = {}) {
+  let dead = !placeholder || typeof placeholder.edit !== 'function';
+  let lastText = '';
+  let pendingText = null;
+  let lastEditAt = -Infinity; // a 1ª edição sai na hora, sem esperar o intervalo
+  let timer = null;
+  let chain = Promise.resolve();
+
+  const runEdit = (text) => {
+    lastText = text;
+    lastEditAt = now();
+    chain = chain.then(async () => {
+      if (dead) return;
+      const payload = { content: text, allowedMentions: { parse: [] } };
+      if (components) payload.components = components;
+      if (!(await editPlaceholder(placeholder, payload))) dead = true;
+    });
+    return chain;
+  };
+
+  const schedule = () => {
+    if (timer || dead || !pendingText) return;
+    const wait = Math.max(0, minIntervalMs - (now() - lastEditAt));
+    timer = setTimeout(() => {
+      timer = null;
+      const text = pendingText;
+      pendingText = null;
+      if (text) void runEdit(text);
+    }, wait);
+    timer.unref?.();
+  };
+
+  function reportStatus(status) {
+    if (dead || !status) return Promise.resolve();
+    const text = progressText(status);
+    if (text === lastText || text === pendingText) return chain;
+    pendingText = text;
+    if (timer) return chain;
+    if (now() - lastEditAt >= minIntervalMs) {
+      const next = pendingText;
+      pendingText = null;
+      return runEdit(next);
+    }
+    schedule();
+    return chain;
+  }
+
+  return {
+    reportStatus,
+    reportActivity(activity) {
+      const status = activityStatus(activity);
+      return status ? reportStatus(status) : Promise.resolve();
+    },
+    // Encerra a narração: cancela o status agendado e espera qualquer
+    // edição em voo terminar. Chamado antes da edição final/apagamento do
+    // placeholder para um status atrasado nunca sobrescrever a resposta.
+    async stop() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      pendingText = null;
+      dead = true;
+      await chain;
+    },
+    // Entrega na hora o status pendente (ex.: fim de uma etapa longa);
+    // quem chama no fim da geração não precisa disto — a edição final da
+    // resposta substitui o ⏳ de qualquer forma.
+    async flush() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (pendingText) {
+        const text = pendingText;
+        pendingText = null;
+        await runEdit(text);
+      }
+      await chain;
+    },
+    get dead() { return dead; },
+  };
 }
 
 // Texto curto de posição na fila (para logs/avisos):

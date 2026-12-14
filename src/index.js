@@ -29,7 +29,7 @@ import { writeMcpConfig } from './commandcode.js';
 import { writeClaudeMcpConfig } from './claude.js';
 import { createMemoryStore, selectCaptureWindow, captureMessages as storeCaptureMessages, formatProfileForPrompt, dayKeyOf, analyzeDay } from './memory.js';
 import { createMemoryScope } from './memory-scope.js';
-import { shouldReact, markDone, markError, markCancelled, queuePosition, addExpressiveReaction, createPlaceholder, editPlaceholder, discardPlaceholder } from './feedback.js';
+import { shouldReact, markDone, markError, markCancelled, queuePosition, addExpressiveReaction, createPlaceholder, editPlaceholder, discardPlaceholder, createProgressReporter } from './feedback.js';
 import { requestedReaction, isLaughyMessage, LAUGH_EMOJI } from './reactions.js';
 import { quotaEmbed, statusEmbed, metricsEmbed, modelListEmbed, userModelListEmbed, promptListEmbed, helpEmbed, memoriaEmbed, noticeEmbed, serversEmbed, quotaListEmbed, idEmbed, settingsSavedEmbed, memoryUpdatedEmbed, modelConfirmationEmbed, stopButtonsRow, threadButtonsRow, modelSelectMenu, threadNameFor } from './ui.js';
 import { askWithRetry, formatFriendlyError, userPromptBlock } from './bridge.js';
@@ -1660,10 +1660,20 @@ async function processBatch(items, run) {
   // notifica). Só para quem o feedback atende; falhou, o envio é reply normal.
   // O botão Parar fica no ⏳ enquanto gera e sai na edição final. Mandar a
   // mensagem tira o "digitando" do Discord, então ele é renovado logo em seguida.
+  const stopRow = [stopButtonsRow()];
   const placeholder = shouldReact({ isTarget: target, mentionsBot: forced })
-    ? await createPlaceholder(last, [stopButtonsRow()])
+    ? await createPlaceholder(last, stopRow)
     : null;
   if (placeholder) typing.poke();
+  // Narração de progresso no ⏳: edita o placeholder com frases humanas do
+  // que o bot está fazendo (imagem, busca na web, leitura...) enquanto gera;
+  // a edição final da resposta substitui o status ao fim. Sem placeholder
+  // (ou se a edição falhar), o narrador fica mudo e nada muda.
+  const progress = createProgressReporter(placeholder, { components: stopRow });
+  const hasImage = items.some((item) =>
+    ((item.message?.attachments?.size ?? item.message?.attachments?.length ?? 0) > 0)
+    || /https?:\/\/\S+\.(?:png|jpe?g|gif|webp)(?:\?\S*)?/i.test(item.content ?? ''));
+  if (hasImage) progress.reportStatus('Estou analisando a imagem');
   for (const item of items) {
     await attachImages(item, where).catch((err) => {
       logger.warn({ err, canal: where }, 'falha ao preparar imagens; seguindo sem elas');
@@ -1689,6 +1699,7 @@ async function processBatch(items, run) {
     if (!activity) return;
     logger.info(`${backend.name}: ${activity}`);
     typing.poke(); // "digitando" enquanto ele pesquisa/usa ferramentas
+    progress.reportActivity(activity); // ⏳ conta o que ele está fazendo
   };
   try {
     if (backend.name === 'commandcode') {
@@ -1755,6 +1766,7 @@ async function processBatch(items, run) {
     const stats = { segundos: elapsed, turnos: res.numTurns, custoEstimadoUsd: res.costUsd, mensagensNaSessao: store.info(key)?.messages };
     if (res.isError) {
       logger.error({ ...stats, subtype: res.subtype }, `${backend.name} retornou erro: ${preview(res.text)}`);
+      await progress.stop();
       await send(last, formatFriendlyError(), { mentions: items.flatMap((i) => i.mentions ?? []), placeholder }).catch(() => {});
       if (shouldReact({ isTarget: target, mentionsBot: forced })) void markError(last, client.user.id);
       return;
@@ -1771,6 +1783,7 @@ async function processBatch(items, run) {
     }
     if (noReply) {
       logger.info({ canal: where, autor: displayName(last), ...stats }, `${backend.name} decidiu não responder`);
+      await progress.stop();
       void discardPlaceholder(placeholder);
     } else {
       const { replyTo, text } = parsed;
@@ -1785,6 +1798,7 @@ async function processBatch(items, run) {
       // Com placeholder, a resposta edita a mensagem ⏳ (salvo reply a outra
       // pessoa do contexto, que precisa ser mensagem nova para marcar; aí o
       // ⏳ sai de cena agora para não ficar órfão).
+      await progress.stop();
       if (replyMessage) void discardPlaceholder(placeholder);
       const sentOk = await send(replyMessage ?? last, text, { mentions, components, placeholder: replyMessage ? null : placeholder });
       if (!sentOk) {
@@ -1810,12 +1824,14 @@ async function processBatch(items, run) {
       if (backendSucceeded) monitor.setGenerationOutcome(generationId, 'delivery_cancelled');
       else monitor.finishGeneration({ id: generationId, modelSucceeded: false, outcome: 'cancelled' });
       logger.info({ canal: where, segundos: ((Date.now() - started) / 1000).toFixed(1) }, 'geração descartada');
+      await progress.stop();
       void discardPlaceholder(placeholder);
       return;
     }
     if (backendSucceeded) monitor.setGenerationOutcome(generationId, 'delivery_failed');
     else monitor.finishGeneration({ id: generationId, modelSucceeded: false, outcome: 'failed' });
     logger.error({ err }, 'falha ao gerar resposta');
+    await progress.stop();
     await send(last, formatFriendlyError(err), { mentions: items.flatMap((i) => i.mentions ?? []), placeholder }).catch(() => {});
     if (shouldReact({ isTarget: target, mentionsBot: forced })) void markError(last, client.user.id);
   } finally {
