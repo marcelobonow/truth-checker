@@ -219,6 +219,22 @@ export function isNoReply(text) {
   return text.trim().replace(/^[`\s]+|[`\s.!]+$/g, '') === NO_REPLY;
 }
 
+// Prévia do texto parcial (streaming) que pode ir ao Discord enquanto o modelo
+// escreve, ou null enquanto ainda não dá para saber o que mostrar sem vazar o
+// protocolo: diretiva [responder: #n]/[reagir: …] chegando aos pedaços
+// (colchete aberto sem fechar) ou um NO_REPLY sendo digitado ("NO_", "`NO_REP").
+// O texto já sai sem as diretivas completas, como na resposta final.
+export function streamingPreview(text, { allowReplyTarget = true } = {}) {
+  const raw = String(text ?? '');
+  if (!raw.trim()) return null;
+  const body = parseDirective(raw, { allowReplyTarget }).text.trim();
+  if (!body) return null;
+  if (body.startsWith('[') && !body.includes(']')) return null;
+  const bare = body.replace(/^[`\s]+/, '').replace(/[`\s.!]+$/, '');
+  if (NO_REPLY.startsWith(bare)) return null;
+  return body;
+}
+
 // Motivo para começar uma sessão nova em vez de retomar (ou null).
 export function sessionResetReason(info, { maxMessages, maxContextTokens = 0, idleMs }, now) {
   if (!info) return null;
@@ -266,6 +282,7 @@ export async function askClaude({ key, mode, prompt, store, config, backend = cl
       cwd,
       bin: config.bin,
       timeoutMs: config.timeoutMs,
+      idleTimeoutMs: config.idleTimeoutMs,
       onEvent: onEvent ? (event) => onEvent(event, { attempt: attemptNumber }) : undefined,
       signal,
     });
@@ -293,10 +310,13 @@ export async function askClaude({ key, mode, prompt, store, config, backend = cl
 
 export const GENERIC_ERROR_MESSAGE = '⚠️ Deu um erro ao gerar a resposta. Tente de novo em instantes; se persistir, avise um admin.';
 
+export const IDLE_ERROR_MESSAGE = '⚠️ O modelo parou de responder no meio da geração e eu interrompi para não segurar a fila. Tente de novo; se repetir, escolha outro modelo no `/model`.';
+
 // Texto amigável para mostrar ao usuário em qualquer falha de geração. Nunca
-// expõe o erro cru (stderr/código do CLI) ao Discord; o parâmetro é aceito
-// para o chamador passar o erro sem pensar, mas é ignorado de propósito.
-export function formatFriendlyError(_err) {
+// expõe o erro cru (stderr/código do CLI) ao Discord: só o tipo de falha
+// escolhe entre textos fixos (inatividade tem dica própria; o resto é genérico).
+export function formatFriendlyError(err) {
+  if (err?.code === 'IDLE_TIMEOUT') return IDLE_ERROR_MESSAGE;
   return GENERIC_ERROR_MESSAGE;
 }
 
@@ -330,6 +350,9 @@ const numericStatus = (value) => {
 export function isTransientError(err) {
   if (!err || typeof err !== 'object') return false;
   if (err.name === 'AbortError') return false;
+  // Modelo que travou sem atividade não ganha outra chance: repetir seguraria
+  // a fila pelo mesmo tempo de novo (runner.js, idleTimeoutMs).
+  if (err.code === 'IDLE_TIMEOUT') return false;
   const codeStatus = numericStatus(err.code);
   if (codeStatus != null && TRANSIENT_HTTP_STATUSES.has(codeStatus)) return true;
   const responseStatus = numericStatus(err.response?.status);

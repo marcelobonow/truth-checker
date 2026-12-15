@@ -133,8 +133,23 @@ export function describeEvent({ type, event }) {
     return describe ? describe(event.input ?? {}) : `usando ferramenta ${event.toolName}`;
   }
   if (event.type === 'tool_denied') return `ferramenta negada: ${event.toolName}`;
+  if (event.type === 'thinking_start') return 'pensando';
   if (event.type === 'message_end' && event.content?.some((b) => b.type === 'text' && b.text?.trim())) return 'gerando resposta';
   return null;
+}
+
+// Texto parcial da mensagem do modelo, para o streaming no Discord. O CLI
+// (v1.96, `-p --output-format json`) emite `message_start` a cada mensagem
+// nova do assistente e `message_update` a cada delta com o conteúdo
+// ACUMULADO (blocos thinking/text) — mais robusto que somar `text_delta`.
+// Devolve '' no início de mensagem (zera a prévia), o texto acumulado num
+// update, e undefined para os demais eventos (nada muda). O raciocínio
+// (blocos thinking) nunca entra: só vira o status "pensando" (describeEvent).
+export function partialText({ type, event }) {
+  if (type !== 'event' || !event) return undefined;
+  if (event.type === 'message_start') return '';
+  if (event.type !== 'message_update' || !Array.isArray(event.content)) return undefined;
+  return event.content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('');
 }
 
 // Mensagem exata do CLI ao retomar sessão inexistente (verificada em 2026-09-17).
@@ -188,6 +203,6 @@ export function writeMcpConfig(dir, url) {
   fs.writeFileSync(file, `${JSON.stringify({ mcpServers: { discord: { type: 'http', url } } }, null, 2)}\n`, 'utf8');
 }
 
-export function run({ prompt, args, cwd, bin, timeoutMs = 600_000, onEvent, signal }, spawnImpl) {
-  return runCli({ prompt, args, cwd, bin, timeoutMs, onEvent, signal, parseResult, parseLine, label: 'command-code', resultOnFailure: true }, spawnImpl);
+export function run({ prompt, args, cwd, bin, timeoutMs = 600_000, idleTimeoutMs = 0, onEvent, signal }, spawnImpl) {
+  return runCli({ prompt, args, cwd, bin, timeoutMs, idleTimeoutMs, onEvent, signal, parseResult, parseLine, label: 'command-code', resultOnFailure: true }, spawnImpl);
 }

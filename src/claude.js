@@ -143,8 +143,8 @@ export function describeEvent(event) {
 }
 
 // Roda `claude` uma vez (ver runner.js).
-export function runClaude({ prompt, args, cwd, bin = 'claude', timeoutMs = 600_000, onEvent, signal }, spawnImpl) {
-  return runCli({ prompt, args, cwd, bin, timeoutMs, onEvent, signal, parseResult, parseLine, label: 'claude' }, spawnImpl);
+export function runClaude({ prompt, args, cwd, bin = 'claude', timeoutMs = 600_000, idleTimeoutMs = 0, onEvent, signal }, spawnImpl) {
+  return runCli({ prompt, args, cwd, bin, timeoutMs, idleTimeoutMs, onEvent, signal, parseResult, parseLine, label: 'claude' }, spawnImpl);
 }
 
 // ---- interface de backend (ver backend.js) ----

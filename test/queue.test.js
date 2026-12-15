@@ -41,3 +41,30 @@ test('size conta a tarefa em andamento e as que esperam; zera quando tudo termin
   await c.catch(() => {});
   assert.equal(queue.size(), 0);
 });
+
+test('onAhead: avisa quantos estão na frente ao entrar e a cada avanço, nunca depois de começar', async () => {
+  const queue = createQueue();
+  const seen = { a: [], b: [], c: [] };
+  let releaseA;
+  let releaseB;
+  const a = queue.add(() => new Promise((r) => (releaseA = r)), { onAhead: (n) => seen.a.push(n) });
+  const b = queue.add(() => new Promise((r) => (releaseB = r)), { onAhead: (n) => seen.b.push(n) });
+  const c = queue.add(async () => 'c', { onAhead: (n) => seen.c.push(n) });
+  await sleep(0);
+  assert.deepEqual(seen, { a: [0], b: [1], c: [2] });
+  releaseA();
+  await a;
+  await sleep(0);
+  assert.deepEqual(seen.b, [1]); // b começou: não recebe mais aviso
+  assert.deepEqual(seen.c, [2, 1]);
+  releaseB();
+  await Promise.all([b, c]);
+  assert.deepEqual(seen.c, [2, 1]);
+});
+
+test('onAhead que lança não trava a fila', async () => {
+  const queue = createQueue();
+  const first = queue.add(async () => 1, { onAhead: () => { throw new Error('boom'); } });
+  const second = queue.add(async () => 2, { onAhead: () => { throw new Error('boom'); } });
+  assert.deepEqual(await Promise.all([first, second]), [1, 2]);
+});

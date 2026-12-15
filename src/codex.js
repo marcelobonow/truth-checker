@@ -127,7 +127,7 @@ export function resolveBin(env = process.env) {
   return env.CODEX_BIN || 'codex';
 }
 
-export async function run({ prompt, args, instructions, sessionId, cwd, bin, timeoutMs = 600_000, onEvent, signal }, spawnImpl) {
+export async function run({ prompt, args, instructions, sessionId, cwd, bin, timeoutMs = 600_000, idleTimeoutMs = 0, onEvent, signal }, spawnImpl) {
   const instructionDir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-codex-'));
   const instructionFile = path.join(instructionDir, 'instructions.md');
   try {
@@ -141,6 +141,7 @@ export async function run({ prompt, args, instructions, sessionId, cwd, bin, tim
       cwd,
       bin,
       timeoutMs,
+      idleTimeoutMs,
       onEvent,
       signal,
       parseLine,

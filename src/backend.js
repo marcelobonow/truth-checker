@@ -1,6 +1,8 @@
 // Escolha do CLI que gera as respostas (BACKEND em settings.js). Cada backend
 // é um módulo com a mesma interface (name, buildRequest, run, describeEvent,
 // isSessionMissing, webDir, resolveBin, supportsUsage) e um settings de modelos.
+// Opcional: partialText(event) para o streaming do texto no ⏳ (hoje só o
+// commandcode emite o conteúdo parcial; os demais seguem só com status).
 const BACKENDS = {
   claude: { module: './claude.js', settings: './settings.claude.js' },
   commandcode: { module: './commandcode.js', settings: './settings.commandcode.js' },

@@ -120,10 +120,11 @@ export async function addExpressiveReaction(message, emoji) {
 // para o canal se o reply falhar). `components` (ex.: botão Parar) vai junto
 // quando informado. Devolve a mensagem criada (para ser editada com a
 // resposta) ou null se não conseguiu mandar — nesse caso o chamador envia a
-// resposta como reply normal. Nunca lança.
-export async function createPlaceholder(message, components) {
+// resposta como reply normal. Nunca lança. `content` troca o ⏳ puro (ex.:
+// já nascer com a posição na fila).
+export async function createPlaceholder(message, components, content = FEEDBACK_EMOJIS.placeholder) {
   if (!message) return null;
-  const payload = { content: FEEDBACK_EMOJIS.placeholder, allowedMentions: { parse: [] } };
+  const payload = { content, allowedMentions: { parse: [] } };
   if (components) payload.components = components;
   try {
     return await message.reply(payload);
@@ -192,6 +193,7 @@ export function activityStatus(activity) {
   if (!text) return null;
   let m;
   if (text === 'gerando resposta') return 'Estou escrevendo a resposta';
+  if (text === 'pensando') return 'Estou pensando';
   if (text.startsWith('limite de uso')) return 'Encontrei um limite de uso; estou aguardando um pouco';
   if (text.startsWith('ferramenta negada')) return 'Uma ferramenta foi negada; estou seguindo sem ela';
   if ((m = text.match(/^procurando na web:\s*"(.*)"$/)) || (m = text.match(/^pesquisando na web:\s*"(.*)"$/))) {
@@ -231,9 +233,30 @@ export function progressText(status) {
   return `${FEEDBACK_EMOJIS.placeholder} ${short}…`;
 }
 
+// Status do ⏳ enquanto o lote espera a vez na fila serial: `ahead` gerações
+// na frente (a que está rodando conta). Zero ou inválido: null (sem fila).
+export function queueStatus(ahead) {
+  const n = Number(ahead);
+  if (!Number.isInteger(n) || n <= 0) return null;
+  return `Na fila: ${n} ${n === 1 ? 'pedido' : 'pedidos'} antes do seu`;
+}
+
+// Prévia da resposta sendo escrita (streaming): o texto parcial, cortado para
+// caber numa mensagem do Discord (2000) com folga para o rodapé, e uma linha
+// pequena "⏳ escrevendo…" no fim. Bloco de código aberto no corte é fechado
+// para o rodapé não cair dentro dele. A resposta final substitui tudo isso.
+const STREAM_PREVIEW_MAX = 1_900;
+export function streamingText(text) {
+  let body = String(text ?? '').trimEnd();
+  if (body.length > STREAM_PREVIEW_MAX) body = `${body.slice(0, STREAM_PREVIEW_MAX - 1)}…`;
+  if (((body.match(/```/g) ?? []).length % 2) === 1) body += '\n```';
+  return `${body}\n-# ${FEEDBACK_EMOJIS.placeholder} escrevendo…`;
+}
+
 // Narrador do placeholder: edita o ⏳ com o status atual conforme o bot
 // trabalha (reportActivity a partir do describeEvent, reportStatus para
-// etapas fora do stream, como analisar uma imagem), com throttle para não
+// etapas fora do stream, como analisar uma imagem, reportText para a prévia
+// do texto que o modelo está escrevendo), com throttle para não
 // martelar a API do Discord em rajadas de eventos, deduplicação de texto
 // repetido e serialização das edições. Mantém `components` (botão Parar)
 // em toda edição. Best-effort como o resto do arquivo: placeholder
@@ -272,9 +295,10 @@ export function createProgressReporter(placeholder, { components, minIntervalMs 
     timer.unref?.();
   };
 
-  function reportStatus(status) {
-    if (dead || !status) return Promise.resolve();
-    const text = progressText(status);
+  // Conteúdo pronto da próxima edição: o mais recente vence (status ou
+  // prévia do texto); repetido do que já está na tela é ignorado.
+  function report(text) {
+    if (dead || !text) return Promise.resolve();
     if (text === lastText || text === pendingText) return chain;
     pendingText = text;
     if (timer) return chain;
@@ -287,11 +311,18 @@ export function createProgressReporter(placeholder, { components, minIntervalMs 
     return chain;
   }
 
+  const reportStatus = (status) => (status ? report(progressText(status)) : Promise.resolve());
+
   return {
     reportStatus,
     reportActivity(activity) {
       const status = activityStatus(activity);
       return status ? reportStatus(status) : Promise.resolve();
+    },
+    // Prévia do texto que o modelo está escrevendo (já sem diretivas; ver
+    // streamingPreview em bridge.js). Vazio não edita.
+    reportText(text) {
+      return String(text ?? '').trim() ? report(streamingText(text)) : Promise.resolve();
     },
     // Encerra a narração: cancela o status agendado e espera qualquer
     // edição em voo terminar. Chamado antes da edição final/apagamento do
@@ -321,6 +352,62 @@ export function createProgressReporter(placeholder, { components, minIntervalMs 
       await chain;
     },
     get dead() { return dead; },
+  };
+}
+
+// ⏳ antecipado: postado assim que o lote fecha (antes de esperar a vez na
+// fila serial), para a pessoa ver na hora que o bot pegou o pedido. Enquanto
+// espera, setAhead(n) mostra "Na fila: n pedidos antes do seu" (0 = ⏳ puro);
+// as edições são serializadas e deduplicadas. Quando a vez chega, take()
+// encerra as atualizações, espera a última edição e entrega o placeholder
+// (Message ou null) a quem vai gerar — junto com `queued`, se ele chegou a
+// mostrar posição. discard() apaga o ⏳ se ninguém o pegou ainda (lote
+// cancelado/descartado antes da vez); discard({ force: true }) apaga mesmo
+// depois do take() (quem gerava falhou sem chegar a responder). Best-effort
+// como o resto: nunca lança.
+export function createQueuedPlaceholder(message, { components } = {}) {
+  let created = null; // Promise<Message|null>, criada no primeiro setAhead
+  let chain = Promise.resolve();
+  let shown = null;
+  let queued = false;
+  let closed = false;
+
+  const contentFor = (ahead) => {
+    const status = queueStatus(ahead);
+    return status ? progressText(status) : FEEDBACK_EMOJIS.placeholder;
+  };
+
+  return {
+    setAhead(ahead) {
+      if (closed) return;
+      const content = contentFor(ahead);
+      if (content !== FEEDBACK_EMOJIS.placeholder) queued = true;
+      if (!created) {
+        shown = content;
+        created = createPlaceholder(message, components, content);
+        chain = created.then(() => {});
+        return;
+      }
+      if (content === shown) return;
+      shown = content;
+      chain = chain.then(async () => {
+        if (closed) return;
+        const payload = { content, allowedMentions: { parse: [] } };
+        if (components) payload.components = components;
+        await editPlaceholder(await created, payload);
+      });
+    },
+    async take() {
+      closed = true;
+      await chain;
+      return { placeholder: created ? await created : null, queued };
+    },
+    async discard({ force = false } = {}) {
+      if (closed && !force) return;
+      const { placeholder } = await this.take();
+      await discardPlaceholder(placeholder);
+    },
+    get taken() { return closed; },
   };
 }
 

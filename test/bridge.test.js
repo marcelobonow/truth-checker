@@ -166,6 +166,9 @@ test('askClaude: full usa workDir e bypass; web usa webDir e --tools; prompt ext
   assert.ok(web.prompt.endsWith('\n\noi'));
   assert.equal(web.bin, 'claude');
   assert.equal(web.timeoutMs, 1000);
+  assert.equal(web.idleTimeoutMs, undefined); // sem config: runner usa o padrão (desligado)
+  await askClaude({ key: 'g3', mode: 'web', prompt: 'oi', store, config: { ...config, idleTimeoutMs: 120_000 }, runner });
+  assert.equal(runner.calls[2].idleTimeoutMs, 120_000);
 });
 
 test('askClaude: sessão inválida → limpa, repete sem --resume e salva a nova', async () => {
@@ -878,4 +881,36 @@ test('buildUserMessage: mensagem só com imagem (sem texto) fica só com o bloco
   const text = buildUserMessage({ guildName: 'S', channelName: 'c', authorName: 'Bob', items });
   assert.match(text, /\n\[imagem anexada "a.png": Gato.\]\n/);
   assert.match(text, /a última: "\[imagem anexada "a.png": Gato.\]"/);
+});
+
+import { streamingPreview, IDLE_ERROR_MESSAGE } from '../src/bridge.js';
+
+test('streamingPreview: texto parcial sem diretivas; segura colchete aberto e NO_REPLY chegando', () => {
+  assert.equal(streamingPreview('Olá, tudo bem'), 'Olá, tudo bem');
+  assert.equal(streamingPreview(''), null);
+  assert.equal(streamingPreview('   \n'), null);
+  // diretiva chegando aos pedaços
+  assert.equal(streamingPreview('[respon'), null);
+  assert.equal(streamingPreview('[responder: #3'), null);
+  assert.equal(streamingPreview('[responder: #3]'), null);
+  assert.equal(streamingPreview('[responder: #3]\nOi, Gil'), 'Oi, Gil');
+  assert.equal(streamingPreview('[reagir: 😂'), null);
+  assert.equal(streamingPreview('[reagir: 😂] Boa'), 'Boa');
+  // não-alvo: a diretiva de reply some do texto, como na resposta final
+  assert.equal(streamingPreview('[responder: #2] Oi', { allowReplyTarget: false }), 'Oi');
+  // NO_REPLY sendo digitado (ou completo) nunca aparece
+  for (const partial of ['N', 'NO_', 'NO_REP', 'NO_REPLY', '`NO_REPLY`', '[reagir: 😂] NO_RE']) {
+    assert.equal(streamingPreview(partial), null, partial);
+  }
+  assert.equal(streamingPreview('Não sei'), 'Não sei');
+  // link markdown não é confundido com diretiva quando o colchete fecha
+  assert.equal(streamingPreview('[docs](https://x.y) diz'), '[docs](https://x.y) diz');
+});
+
+test('IDLE_TIMEOUT: não é repetido e tem mensagem amigável própria, sem erro cru', () => {
+  const idle = Object.assign(new Error('command-code ficou 120 s sem nenhuma atividade e foi interrompido'), { code: 'IDLE_TIMEOUT' });
+  assert.equal(isTransientError(idle), false);
+  assert.equal(formatFriendlyError(idle), IDLE_ERROR_MESSAGE);
+  assert.doesNotMatch(IDLE_ERROR_MESSAGE, /command-code|IDLE_TIMEOUT|120/);
+  assert.equal(formatFriendlyError(new Error('outra')), GENERIC_ERROR_MESSAGE);
 });

@@ -36,3 +36,17 @@ test('todos os settings de backend exportam a mesma forma', async () => {
     }
   }
 });
+
+test('commandcode: raciocínio vira atividade "pensando"; partialText segue o texto acumulado da mensagem', () => {
+  const ev = (event) => ({ type: 'event', event });
+  assert.equal(commandcode.describeEvent(ev({ type: 'thinking_start' })), 'pensando');
+  assert.equal(commandcode.describeEvent(ev({ type: 'thinking_delta', delta: 'x' })), null);
+  // formato observado na v1.96.1 (-p --output-format json)
+  assert.equal(commandcode.partialText(ev({ type: 'message_start' })), '');
+  assert.equal(commandcode.partialText(ev({ type: 'message_update', content: [{ type: 'thinking', thinking: 'segredo' }] })), '');
+  assert.equal(commandcode.partialText(ev({ type: 'message_update', content: [{ type: 'thinking', thinking: 'segredo' }, { type: 'text', text: '17 vezes' }] })), '17 vezes');
+  assert.equal(commandcode.partialText(ev({ type: 'text_delta', delta: '17' })), undefined);
+  assert.equal(commandcode.partialText(ev({ type: 'tool_queued', toolName: 'web_search', input: {} })), undefined);
+  assert.equal(commandcode.partialText({ type: 'result', finalText: 'x' }), undefined);
+  assert.equal(commandcode.partialText(ev({ type: 'message_update' })), undefined);
+});

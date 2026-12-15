@@ -14,6 +14,9 @@ import {
   activityStatus,
   progressText,
   createProgressReporter,
+  queueStatus,
+  streamingText,
+  createQueuedPlaceholder,
 } from '../src/feedback.js';
 
 // Mock mínimo no formato do discord.js: message.react(emoji),
@@ -354,4 +357,114 @@ test('queuePosition: textos pt-BR curtos por estado', () => {
   assert.equal(queuePosition({ queueSize: 5, batcherSize: 5, isRunning: true }), 'gerando agora');
   // fila tem prioridade sobre lote fechando
   assert.equal(queuePosition({ queueSize: 2, batcherSize: 5, isRunning: false }), 'na fila (posição 2)');
+});
+
+test('activityStatus: raciocínio do modelo vira "Estou pensando"', () => {
+  assert.equal(activityStatus('pensando'), 'Estou pensando');
+});
+
+test('queueStatus: posição na fila em pt-BR; sem fila é null', () => {
+  assert.equal(queueStatus(1), 'Na fila: 1 pedido antes do seu');
+  assert.equal(queueStatus(3), 'Na fila: 3 pedidos antes do seu');
+  assert.equal(queueStatus(0), null);
+  assert.equal(queueStatus(-1), null);
+  assert.equal(queueStatus(undefined), null);
+});
+
+test('streamingText: prévia + rodapé pequeno; longa é cortada; bloco de código aberto é fechado', () => {
+  assert.equal(streamingText('Olá, tudo'), 'Olá, tudo\n-# ⏳ escrevendo…');
+  const long = streamingText('a'.repeat(5000));
+  assert.ok(long.length <= 2000, `cabe no Discord (${long.length})`);
+  assert.match(long, /a…\n-# ⏳ escrevendo…$/);
+  assert.equal(streamingText('veja:\n```js\nconst x = 1'), 'veja:\n```js\nconst x = 1\n```\n-# ⏳ escrevendo…');
+  assert.equal(streamingText('```js\nx\n```\nfim'), '```js\nx\n```\nfim\n-# ⏳ escrevendo…');
+});
+
+test('createProgressReporter reportText: edita com a prévia; status depois volta a ser status', async () => {
+  const edits = [];
+  const placeholder = { edit: async (payload) => { edits.push(payload.content); } };
+  const reporter = createProgressReporter(placeholder, { minIntervalMs: 0 });
+  await reporter.reportText('Primeira');
+  await reporter.reportText('Primeira parte');
+  await reporter.reportText('Primeira parte'); // repetido: não edita
+  await reporter.reportText('   '); // vazio: não edita
+  await reporter.reportActivity('procurando na web: "x"');
+  assert.deepEqual(edits, [
+    'Primeira\n-# ⏳ escrevendo…',
+    'Primeira parte\n-# ⏳ escrevendo…',
+    '⏳ Estou procurando na internet sobre “x”…',
+  ]);
+});
+
+function fakeTarget() {
+  const rec = { replies: [], edits: [], deleted: 0 };
+  const placeholder = {
+    edit: async (payload) => { rec.edits.push(payload); },
+    delete: async () => { rec.deleted += 1; },
+  };
+  const message = {
+    reply: async (payload) => { rec.replies.push(payload); return placeholder; },
+    channel: { send: async () => { throw new Error('não deve chegar aqui'); } },
+  };
+  return { message, placeholder, rec };
+}
+
+test('createQueuedPlaceholder: nasce na hora, mostra a posição e entrega o ⏳ na vez', async () => {
+  const row = { type: 1, components: [] };
+  const { message, placeholder, rec } = fakeTarget();
+  const feedback = createQueuedPlaceholder(message, { components: [row] });
+  feedback.setAhead(0);
+  feedback.setAhead(2);
+  feedback.setAhead(2); // igual: não edita
+  feedback.setAhead(1);
+  await new Promise((resolve) => setTimeout(resolve, 5)); // as edições saem enquanto espera
+  const taken = await feedback.take();
+  assert.equal(taken.placeholder, placeholder);
+  assert.equal(taken.queued, true);
+  assert.deepEqual(rec.replies, [{ content: '⏳', allowedMentions: { parse: [] }, components: [row] }]);
+  assert.deepEqual(rec.edits.map((e) => e.content), ['⏳ Na fila: 2 pedidos antes do seu…', '⏳ Na fila: 1 pedido antes do seu…']);
+  assert.deepEqual(rec.edits[0].components, [row]);
+  feedback.setAhead(5); // depois do take: ignorado
+  await feedback.discard(); // já entregue: não apaga
+  assert.equal(rec.edits.length, 2);
+  assert.equal(rec.deleted, 0);
+});
+
+test('createQueuedPlaceholder: sem fila não marca queued; discard apaga antes da vez; force apaga depois', async () => {
+  const a = fakeTarget();
+  const idle = createQueuedPlaceholder(a.message);
+  idle.setAhead(0);
+  assert.deepEqual(await idle.take(), { placeholder: a.placeholder, queued: false });
+
+  const b = fakeTarget();
+  const cancelled = createQueuedPlaceholder(b.message);
+  cancelled.setAhead(3);
+  await cancelled.discard();
+  assert.equal(b.rec.deleted, 1);
+  assert.equal(cancelled.taken, true);
+
+  const c = fakeTarget();
+  const failed = createQueuedPlaceholder(c.message);
+  failed.setAhead(0);
+  await failed.take();
+  await failed.discard({ force: true });
+  assert.equal(c.rec.deleted, 1);
+
+  // Nunca criado (lote sem setAhead) ou reply falhando: take devolve null, nada lança.
+  const never = createQueuedPlaceholder(a.message);
+  assert.deepEqual(await never.take(), { placeholder: null, queued: false });
+  const doomed = createQueuedPlaceholder({ reply: async () => { throw new Error('x'); }, channel: { send: async () => { throw new Error('x'); } } });
+  doomed.setAhead(1);
+  assert.deepEqual(await doomed.take(), { placeholder: null, queued: true });
+  await assert.doesNotReject(doomed.discard({ force: true }));
+});
+
+test('createQueuedPlaceholder: take descarta posição ainda não editada (vez chegou antes)', async () => {
+  const { message, rec } = fakeTarget();
+  const feedback = createQueuedPlaceholder(message);
+  feedback.setAhead(0);
+  feedback.setAhead(1);
+  const taken = await feedback.take(); // mesma volta: a edição pendente não sai
+  assert.equal(taken.queued, true);
+  assert.equal(rec.edits.length, 0);
 });

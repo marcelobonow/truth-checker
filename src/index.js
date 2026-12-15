@@ -8,7 +8,7 @@ import { createQueue } from './queue.js';
 import { createBatcher } from './batcher.js';
 import { createInflight } from './inflight.js';
 import { splitMessage } from './split.js';
-import { resolveMode, isTarget, skipReason, sessionKey, buildUserMessage, isNoReply, selectContext, parseDirective, sessionResetReason, hasText, mentionsByName, isDirectMessageToBot } from './bridge.js';
+import { resolveMode, isTarget, skipReason, sessionKey, buildUserMessage, isNoReply, selectContext, parseDirective, sessionResetReason, hasText, mentionsByName, isDirectMessageToBot, streamingPreview } from './bridge.js';
 import { selectBackend } from './backend.js';
 import { judge, compileDictionary } from './heuristic.js';
 import { parseDictionary } from './dicionario.js';
@@ -29,7 +29,7 @@ import { writeMcpConfig } from './commandcode.js';
 import { writeClaudeMcpConfig } from './claude.js';
 import { createMemoryStore, selectCaptureWindow, captureMessages as storeCaptureMessages, formatProfileForPrompt, dayKeyOf, analyzeDay } from './memory.js';
 import { createMemoryScope } from './memory-scope.js';
-import { shouldReact, markDone, markError, markCancelled, queuePosition, addExpressiveReaction, createPlaceholder, editPlaceholder, discardPlaceholder, createProgressReporter } from './feedback.js';
+import { shouldReact, markDone, markError, markCancelled, queuePosition, addExpressiveReaction, createPlaceholder, editPlaceholder, discardPlaceholder, createProgressReporter, createQueuedPlaceholder } from './feedback.js';
 import { requestedReaction, isLaughyMessage, LAUGH_EMOJI } from './reactions.js';
 import { quotaEmbed, statusEmbed, metricsEmbed, modelListEmbed, userModelListEmbed, promptListEmbed, helpEmbed, memoriaEmbed, noticeEmbed, serversEmbed, quotaListEmbed, idEmbed, settingsSavedEmbed, memoryUpdatedEmbed, modelConfirmationEmbed, stopButtonsRow, threadButtonsRow, modelSelectMenu, threadNameFor } from './ui.js';
 import { askWithRetry, formatFriendlyError, userPromptBlock } from './bridge.js';
@@ -129,6 +129,9 @@ const config = {
   webDir: backend.webDir(ROOT),
   bin,
   timeoutMs: Number(env.CLAUDE_TIMEOUT_MS) || 600_000,
+  // Teto SEM atividade do CLI (nenhum evento, delta de texto ou de raciocínio):
+  // corta o modelo travado sem esperar o teto absoluto acima. 0 desliga.
+  idleTimeoutMs: env.CLAUDE_IDLE_TIMEOUT_MS?.trim() ? Math.max(0, Number(env.CLAUDE_IDLE_TIMEOUT_MS) || 0) : 120_000,
   batchDelayMs: Number(env.BATCH_DELAY_MS) || 5_000,
   extraPrompt: { web: prompts.web.text, full: prompts.full.text },
   model: { vision: MODEL.vision || undefined },
@@ -296,13 +299,31 @@ const batcher = createBatcher({
       channelId: items[0].message.channelId,
       guildId: items[0].message.guildId,
     });
+    // ⏳ na hora em que o lote fecha, antes de anexos e da vez na fila, para
+    // quem vai receber resposta certa (menção/reply ao bot, ou alvo quando o
+    // juiz local está desligado). Alvo sem menção com juiz ligado continua
+    // ganhando o ⏳ só depois do juiz, para não piscar em toda conversa.
+    const lastItem = items.at(-1);
+    const forced = items.some((i) => i.replyToBot || i.mentionsBot);
+    const feedback = shouldReact({ isTarget: lastItem.target, mentionsBot: forced }) && (forced || !config.judge)
+      ? createQueuedPlaceholder(lastItem.message, { components: [stopButtonsRow()] })
+      : null;
+    feedback?.setAhead(0);
+    // Cancelado antes da vez (Parar, /parar, mensagem nova do autor): o ⏳
+    // sai na hora; depois que a geração pega o ⏳, quem cuida é o processBatch.
+    run.signal.addEventListener('abort', () => void feedback?.discard(), { once: true });
     Promise.all(items.map((item) => item.ready))
       .then(() => {
-        const last = items.at(-1).message;
+        const last = lastItem.message;
         logger.info({ canal: whereOf(last), autor: displayName(last), naFila: queue.size() }, 'lote pronto: entrando na fila de respostas');
-        return queue.add(() => processBatch(items, run));
+        return queue.add(() => processBatch(items, run, feedback), { onAhead: (ahead) => feedback?.setAhead(ahead) });
       })
-      .catch((err) => logger.error({ err }, 'erro ao preparar anexos do lote'))
+      .catch((err) => {
+        // Anexos que falharam ou processBatch que lançou antes de responder
+        // (o caminho da geração trata os próprios erros e não chega aqui).
+        logger.error({ err }, 'erro ao preparar ou processar o lote');
+        void feedback?.discard({ force: true });
+      })
       .finally(() => inflight.finish(key, run));
   },
   onError: (err) => logger.error({ err }, 'erro no lote'),
@@ -1586,9 +1607,13 @@ async function runMemoryAnalysis(dayISO) {
   });
 }
 
-async function processBatch(items, run) {
+async function processBatch(items, run, feedback = null) {
   const { signal } = run;
-  if (signal.aborted) return; // cancelado enquanto esperava na fila
+  if (signal.aborted) return; // cancelado enquanto esperava na fila (o ⏳ já saiu no abort)
+  // ⏳ postado quando o lote fechou (onFlush): a partir daqui é desta geração.
+  // Retorno antes de gerar (juiz, cancelamento) apaga; cota esgotada edita.
+  const early = feedback ? await feedback.take() : { placeholder: null, queued: false };
+  const dropEarly = () => void discardPlaceholder(early.placeholder);
   captureForMemory(items);
   const { message: last, target, dm = false } = items.at(-1);
   const mode = resolveMode({ guildId: last.guildId, authorId: last.author.id }, config);
@@ -1626,12 +1651,16 @@ async function processBatch(items, run) {
     const detail = { canal: where, autor: displayName(last), pontos: `${verdict.own}+${verdict.contextBonus.toFixed(1)}=${verdict.total.toFixed(1)}`, sinais: verdict.hits };
     if (!verdict.reply) {
       logger.info(detail, 'juiz local: não responder');
+      dropEarly();
       return;
     }
     logger.info(detail, 'juiz local: responder');
   }
 
-  if (signal.aborted) return;
+  if (signal.aborted) {
+    dropEarly();
+    return;
+  }
   const userId = last.author.id;
   // Modelo do autor: a escolha salva (/model) sobrepõe o padrão global do banco.
   // Escolha fora da lista atual (ex.: troca de backend) fica salva, mas esta
@@ -1647,7 +1676,7 @@ async function processBatch(items, run) {
   const quota = userQuotaStore.get(userId);
   if (userId !== ADMIN_USER_ID && quota.spentUsd >= quota.limitUsd && !isFreeModel(entry?.model ?? config.model?.[mode])) {
     const freeHint = [...modelPrices.values()].some((p) => p.input === 0 && p.output === 0) ? ' Enquanto isso, você pode escolher um modelo gratuito (`:free`) no `/model`.' : '';
-    await send(last, `Você atingiu sua cota mensal da categoria **${quota.tier}**. A cota renova no primeiro dia do próximo mês.${freeHint}`);
+    await send(last, `Você atingiu sua cota mensal da categoria **${quota.tier}**. A cota renova no primeiro dia do próximo mês.${freeHint}`, { placeholder: early.placeholder });
     return;
   }
   if (fresh) clearContextMarkers(key);
@@ -1660,16 +1689,20 @@ async function processBatch(items, run) {
   // notifica). Só para quem o feedback atende; falhou, o envio é reply normal.
   // O botão Parar fica no ⏳ enquanto gera e sai na edição final. Mandar a
   // mensagem tira o "digitando" do Discord, então ele é renovado logo em seguida.
+  // O ⏳ antecipado (onFlush) é reaproveitado; sem ele, nasce aqui como antes.
   const stopRow = [stopButtonsRow()];
-  const placeholder = shouldReact({ isTarget: target, mentionsBot: forced })
+  const placeholder = early.placeholder ?? (shouldReact({ isTarget: target, mentionsBot: forced })
     ? await createPlaceholder(last, stopRow)
-    : null;
+    : null);
   if (placeholder) typing.poke();
   // Narração de progresso no ⏳: edita o placeholder com frases humanas do
-  // que o bot está fazendo (imagem, busca na web, leitura...) enquanto gera;
-  // a edição final da resposta substitui o status ao fim. Sem placeholder
-  // (ou se a edição falhar), o narrador fica mudo e nada muda.
+  // que o bot está fazendo (imagem, busca na web, leitura, pensando...) e,
+  // quando o backend expõe o texto parcial, com a prévia da resposta sendo
+  // escrita; a edição final da resposta substitui tudo ao fim. Sem
+  // placeholder (ou se a edição falhar), o narrador fica mudo e nada muda.
   const progress = createProgressReporter(placeholder, { components: stopRow });
+  // Saiu da fila: troca o "Na fila: …" por um status de quem já começou.
+  if (early.queued) progress.reportStatus('Chegou a sua vez; estou lendo a conversa');
   const hasImage = items.some((item) =>
     ((item.message?.attachments?.size ?? item.message?.attachments?.length ?? 0) > 0)
     || /https?:\/\/\S+\.(?:png|jpe?g|gif|webp)(?:\?\S*)?/i.test(item.content ?? ''));
@@ -1693,12 +1726,29 @@ async function processBatch(items, run) {
   const metricsEvents = createBackendMetricHandler({ monitor, generationId, backendName: backend.name, fallbackModel: requestedModel });
   let backendSucceeded = false;
   let registration = null;
+  // Streaming: com o texto parcial do backend (partialText), o ⏳ vira a
+  // prévia da resposta sendo escrita, já sem diretivas e sem um NO_REPLY a
+  // meio caminho (streamingPreview). Mensagem nova do modelo zera a prévia;
+  // ferramenta chamada depois de um texto intermediário volta a ser status.
+  let showingText = false;
   const onEvent = (event, metadata) => {
     metricsEvents(event, metadata);
+    const partial = backend.partialText?.(event);
+    if (partial !== undefined) {
+      const preview = streamingPreview(partial, { allowReplyTarget: target });
+      if (preview) {
+        showingText = true;
+        progress.reportText(preview);
+      } else if (partial === '') {
+        showingText = false;
+      }
+    }
     const activity = backend.describeEvent(event);
     if (!activity) return;
     logger.info(`${backend.name}: ${activity}`);
     typing.poke(); // "digitando" enquanto ele pesquisa/usa ferramentas
+    // Fim da mensagem com texto: a prévia já está na tela, não troca por status.
+    if (activity === 'gerando resposta' && showingText) return;
     progress.reportActivity(activity); // ⏳ conta o que ele está fazendo
   };
   try {

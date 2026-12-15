@@ -8,7 +8,12 @@ import { spawn } from 'node:child_process';
 // que o spawn sem shell não executa).
 // Com `resultOnFailure`, saída com código ≠ 0 que ainda assim traz resultado
 // resolve com ele (ex.: teto de turnos), em vez de rejeitar.
-export function runCli({ prompt, args, cwd, bin, timeoutMs = 600_000, onEvent = () => { }, signal, parseResult, parseLine, label, resultOnFailure = false }, spawnImpl = spawn) {
+// `timeoutMs` é o teto absoluto da execução; `idleTimeoutMs` (0 = desligado)
+// é o teto SEM atividade: cada pedaço de stdout (evento do stream, delta de
+// texto ou de raciocínio) reinicia a contagem. Um modelo que segue pensando ou
+// escrevendo não é cortado por ele; um que travou é, sem esperar o teto
+// absoluto. O erro tem `code: 'IDLE_TIMEOUT'`.
+export function runCli({ prompt, args, cwd, bin, timeoutMs = 600_000, idleTimeoutMs = 0, onEvent = () => { }, signal, parseResult, parseLine, label, resultOnFailure = false }, spawnImpl = spawn) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(abortError());
     const [file, fileArgs] = /\.m?js$/i.test(bin) ? [process.execPath, [bin, ...args]] : [bin, args];
@@ -16,21 +21,33 @@ export function runCli({ prompt, args, cwd, bin, timeoutMs = 600_000, onEvent = 
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let idleTimer = null;
 
     // Rejeita na hora: não espera o 'close', que pode nunca vir se um
     // processo-neto (ex.: comando do Bash) continuar segurando o stdout.
-    const timer = setTimeout(() => {
-      settled = true;
-      killTree(child);
-      reject(new Error(`${label} excedeu o tempo limite de ${timeoutMs} ms`));
-    }, timeoutMs);
-    // Cancelamento externo (ex.: autor mandou mensagem nova): mesmo tratamento do timeout
-    const onAbort = () => {
+    const fail = (err) => {
       settled = true;
       clearTimeout(timer);
+      clearTimeout(idleTimer);
       killTree(child);
-      reject(abortError());
+      reject(err);
     };
+    const timer = setTimeout(() => fail(new Error(`${label} excedeu o tempo limite de ${timeoutMs} ms`)), timeoutMs);
+    // Sem "tempo limite"/"timeout" no texto de propósito: isTransientError
+    // (bridge.js) repetiria a chamada, e quem travou uma vez segura a fila de
+    // novo. Parado é parado: falha logo e libera a vez.
+    const armIdle = () => {
+      if (!(idleTimeoutMs > 0) || settled) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        const err = new Error(`${label} ficou ${Math.round(idleTimeoutMs / 1000)} s sem nenhuma atividade e foi interrompido`);
+        err.code = 'IDLE_TIMEOUT';
+        fail(err);
+      }, idleTimeoutMs);
+    };
+    armIdle();
+    // Cancelamento externo (ex.: autor mandou mensagem nova): mesmo tratamento do timeout
+    const onAbort = () => fail(abortError());
     signal?.addEventListener('abort', onAbort, { once: true });
 
     let pending = ''; // pedaço de linha ainda incompleto
@@ -46,6 +63,7 @@ export function runCli({ prompt, args, cwd, bin, timeoutMs = 600_000, onEvent = 
     };
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (d) => {
+      armIdle();
       stdout += d;
       pending += d;
       const lines = pending.split('\n');
@@ -57,11 +75,13 @@ export function runCli({ prompt, args, cwd, bin, timeoutMs = 600_000, onEvent = 
 
     child.on('error', (err) => {
       clearTimeout(timer);
+      clearTimeout(idleTimer);
       signal?.removeEventListener('abort', onAbort);
       if (!settled) reject(err);
     });
     child.on('close', (code) => {
       clearTimeout(timer);
+      clearTimeout(idleTimer);
       signal?.removeEventListener('abort', onAbort);
       if (settled) return;
       // Última linha sem \n final: entrega a onEvent antes de resolver/rejeitar (RISK-22).

@@ -133,3 +133,50 @@ test('runCli: exceção em onEvent na linha final sem newline também é contida
   assert.equal(errors.length, 1);
   assert.match(errors[0], /falha do consumidor/);
 });
+
+// Processo falso que escreve linhas em instantes dados (ms) e só fecha se
+// `closeAt` for informado; kill() registra a morte.
+function scriptedProcess({ writes = [], closeAt = null, code = 0 }) {
+  const child = new EventEmitter();
+  child.pid = 4243;
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.stdin = new PassThrough();
+  child.killed = false;
+  const timers = [];
+  child.kill = () => { child.killed = true; timers.forEach(clearTimeout); };
+  for (const [at, text] of writes) timers.push(setTimeout(() => child.stdout.write(text), at));
+  if (closeAt != null) timers.push(setTimeout(() => { child.stdout.end(); child.stderr.end(); setImmediate(() => child.emit('close', code)); }, closeAt));
+  return child;
+}
+
+test('runCli: idleTimeoutMs corta quem ficou parado, com code IDLE_TIMEOUT e sem palavra de retry', async () => {
+  let child;
+  const spawnImpl = () => (child = scriptedProcess({ writes: [[5, '{"e":1}\n']] }));
+  const started = Date.now();
+  const err = await runCli({ bin: 'x', args: [], prompt: '', cwd: '.', timeoutMs: 5_000, idleTimeoutMs: 60, parseResult, parseLine, label: 'command-code' }, spawnImpl).catch((e) => e);
+  assert.equal(err.code, 'IDLE_TIMEOUT');
+  assert.match(err.message, /^command-code ficou 0 s sem nenhuma atividade e foi interrompido$/);
+  assert.doesNotMatch(err.message, /time\s?out|tempo limite|excedeu o tempo/i);
+  assert.ok(Date.now() - started < 1_000, 'não esperou o teto absoluto');
+  assert.equal(child.killed, true);
+});
+
+test('runCli: atividade contínua zera a contagem; execução mais longa que o idle termina normal', async () => {
+  const writes = [];
+  for (let at = 20; at <= 200; at += 20) writes.push([at, '{"e":1}\n']);
+  writes.push([210, '{"text":"ok"}\n']);
+  const spawnImpl = () => scriptedProcess({ writes, closeAt: 220 });
+  const events = [];
+  const res = await runCli({ bin: 'x', args: [], prompt: '', cwd: '.', timeoutMs: 5_000, idleTimeoutMs: 80, onEvent: (e) => events.push(e), parseResult, parseLine, label: 'cc' }, spawnImpl);
+  assert.equal(res.text, 'ok');
+  assert.equal(events.length, 11);
+});
+
+test('runCli: idleTimeoutMs 0 (padrão) não corta; o teto absoluto continua valendo', async () => {
+  const spawnImpl = () => scriptedProcess({ writes: [] });
+  await assert.rejects(
+    runCli({ bin: 'x', args: [], prompt: '', cwd: '.', timeoutMs: 80, parseResult, parseLine, label: 'cc' }, spawnImpl),
+    (err) => err.code === undefined && /excedeu o tempo limite de 80 ms/.test(err.message),
+  );
+});
