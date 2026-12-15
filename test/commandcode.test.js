@@ -217,12 +217,47 @@ test('run: sessão inexistente rejeita com a mensagem do CLI (stderr) e isSessio
   }
 });
 
-test('buildRequest vision: só read_file (+search_tools), sem skills, sem yolo, teto de turnos, sem resume', () => {
+test('buildRequest vision: só read_file (+search_tools), sem skills, sem yolo, teto de turnos, --no-session, sem resume', () => {
   const { args } = cc.buildRequest({ mode: 'vision', prompt: 'x', sessionId: 'abc' });
   assert.equal(modOption(args, 'tools'), 'read_file,search_tools');
   assert.ok(args.includes('--no-skills'));
+  assert.ok(args.includes('--no-session'));
   assert.ok(!args.includes('--yolo'));
   assert.equal(flagValue(args, '--max-turns'), '4');
   assert.ok(!args.includes('--resume'));
   assert.match(modOption(args, 'systemPrompt'), /descreve imagens/i);
+});
+
+test('buildRequest: forkSession adiciona --fork-session junto com --resume; noSession omite --resume', () => {
+  const forked = cc.buildRequest({ mode: 'web', prompt: 'oi', sessionId: 's1', forkSession: true });
+  assert.equal(flagValue(forked.args, '--resume'), 's1');
+  assert.ok(forked.args.includes('--fork-session'));
+  assert.equal(forked.forkSession, true);
+
+  const stateless = cc.buildRequest({ mode: 'web', prompt: 'oi', sessionId: 's1', noSession: true });
+  assert.ok(stateless.args.includes('--no-session'));
+  assert.ok(!stateless.args.includes('--resume'));
+});
+
+test('run (ACP): mantém processo command-code acp quente, envia systemPrompt só na 1ª rodada e faz streaming', async (t) => {
+  t.after(() => cc.close());
+  const FAKE_ACP = path.resolve('test/fake-opencode.js');
+  const spawnAcp = (bin, args, opts) => spawn(process.execPath, [FAKE_ACP, ...args], opts);
+  const events = [];
+  const r1 = await cc.run({
+    ...cc.buildRequest({ mode: 'web', prompt: 'primeira', model: 'deepseek/deepseek-v4.1-flash', transport: 'acp' }),
+    cwd: process.cwd(), bin: 'command-code', timeoutMs: 5000, onEvent: (e) => events.push(e),
+  }, spawnAcp);
+  assert.equal(r1.sessionId, 'ses_acp_1');
+  assert.match(r1.text, /\[instruções do sistema\]/);
+  assert.ok(events.some((e) => e.type === 'acp_text'));
+  const pid1 = /pid=(\d+)/.exec(r1.text)?.[1];
+
+  const r2 = await cc.run({
+    ...cc.buildRequest({ mode: 'web', prompt: 'segunda', sessionId: r1.sessionId, model: 'deepseek/deepseek-v4.1-flash', transport: 'acp' }),
+    cwd: process.cwd(), bin: 'command-code', timeoutMs: 5000,
+  }, spawnAcp);
+  const pid2 = /pid=(\d+)/.exec(r2.text)?.[1];
+  assert.equal(pid2, pid1, 'processo ACP do command-code deveria ficar quente');
+  assert.doesNotMatch(r2.text, /\[instruções do sistema\]/, 'rodada retomada não repete systemPrompt para preservar o cache');
 });

@@ -22,8 +22,9 @@ export const FULL_ACCESS_GUILD_IDS = [
 ];
 
 // Qual CLI gera as respostas: 'claude' (Claude Code), 'commandcode' (Command
-// Code) ou 'codex' (Codex CLI). Modelos por backend: settings.<backend>.js.
-// Executáveis: CLAUDE_BIN / COMMANDCODE_BIN / CODEX_BIN no .env.
+// Code), 'codex' (Codex CLI) ou 'opencode' (OpenCode, ACP + CLI).
+// Modelos por backend: settings.<backend>.js.
+// Executáveis: CLAUDE_BIN / COMMANDCODE_BIN / CODEX_BIN / OPENCODE_BIN no .env.
 export const BACKEND = 'commandcode';
 
 // false: só os usuários acima são atendidos (menções de outras pessoas são ignoradas).

@@ -107,8 +107,8 @@ test('commandcode: DISCORD_TOOLS web ganha memory_links_list/read e TOOL_ACTIVIT
   assert.match(commandcode.describeEvent(queued('mcp__discord__memory_links_read', { topic: 'node' })), /memória de links/);
 });
 
-test('runtime-prompt: com oldMessageTools, as 4 history_* aparecem nos três backends (só no web)', () => {
-  for (const backend of ['claude', 'codex', 'commandcode']) {
+test('runtime-prompt: com oldMessageTools, as 4 history_* aparecem nos quatro backends (só no web)', () => {
+  for (const backend of ['claude', 'codex', 'commandcode', 'opencode']) {
     const prompt = prependRuntimeInfo('oi', { backend, mode: 'web', runtime: { oldMessageTools: true } });
     for (const tool of ['mcp__discord__list_servers', 'mcp__discord__list_channels', 'mcp__discord__history_list', 'mcp__discord__history_read'])
       assert.ok(prompt.includes(tool), `${backend} deveria listar ${tool}`);
@@ -117,14 +117,14 @@ test('runtime-prompt: com oldMessageTools, as 4 history_* aparecem nos três bac
   }
 
   // sem o servidor no ar, nada de histórico é anunciado
-  for (const backend of ['claude', 'codex', 'commandcode']) {
+  for (const backend of ['claude', 'codex', 'commandcode', 'opencode']) {
     const prompt = prependRuntimeInfo('oi', { backend, mode: 'web' });
     assert.ok(!prompt.includes('mcp__discord__history_list'), backend);
     assert.ok(!prompt.includes('memory_links'), backend);
   }
 
   // full/vision não anunciam as ferramentas MCP (o full já alcança o local)
-  for (const backend of ['claude', 'codex', 'commandcode']) {
+  for (const backend of ['claude', 'codex', 'commandcode', 'opencode']) {
     for (const mode of ['full', 'vision']) {
       const prompt = prependRuntimeInfo('oi', { backend, mode, runtime: { oldMessageTools: true } });
       assert.ok(!prompt.includes('mcp__discord__history_list'), `${backend}/${mode}`);

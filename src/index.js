@@ -12,7 +12,7 @@ import { resolveMode, isTarget, skipReason, sessionKey, buildUserMessage, isNoRe
 import { selectBackend } from './backend.js';
 import { judge, compileDictionary } from './heuristic.js';
 import { parseDictionary } from './dicionario.js';
-import { fetchUsage, formatUsage, fetchCommandCodeUsage, formatCommandCodeUsage } from './usage.js';
+import { fetchUsage, formatUsage, fetchCommandCodeUsage, formatCommandCodeUsage, getCommandCodeUsageCached } from './usage.js';
 import { collectImages, analyzeImages } from './images.js';
 import { collectFiles, readFiles, rejectedNonImages } from './files.js';
 import { createModelStore, DEFAULT_MODEL_CHOICE, normalizeChoices, choiceValue, choiceName, searchChoices } from './models.js';
@@ -132,7 +132,8 @@ const config = {
   // Teto SEM atividade do CLI (nenhum evento, delta de texto ou de raciocínio):
   // corta o modelo travado sem esperar o teto absoluto acima. 0 desliga.
   idleTimeoutMs: env.CLAUDE_IDLE_TIMEOUT_MS?.trim() ? Math.max(0, Number(env.CLAUDE_IDLE_TIMEOUT_MS) || 0) : 120_000,
-  batchDelayMs: Number(env.BATCH_DELAY_MS) || 5_000,
+  batchDelayMs: Number(env.BATCH_DELAY_MS) || 2_000,
+  maxConcurrency: Math.max(1, Number(env.MAX_CONCURRENT_GENERATIONS) || 3),
   extraPrompt: { web: prompts.web.text, full: prompts.full.text },
   model: { vision: MODEL.vision || undefined },
   effort: { web: EFFORT.web || undefined, full: EFFORT.full || undefined, vision: EFFORT.vision || undefined },
@@ -149,6 +150,7 @@ const config = {
 // após "digitando" precisa cobrir esse intervalo, senão o lote fecha no meio.
 config.typingDelayMs = Math.max(config.batchDelayMs, 12_000);
 const token = required('DISCORD_TOKEN');
+fs.mkdirSync(config.webDir, { recursive: true });
 if (config.images.max > 0) fs.mkdirSync(config.imagesDir, { recursive: true });
 if (config.targetUserIds.length === 0) {
   console.error('Preencha TARGET_USER_IDS em src/users.js (modelo: src/users.example.js)');
@@ -181,7 +183,11 @@ function ensureDefaultModel({ exitOnError = false } = {}) {
   let entry = entryByValue.get(savedDefault);
   if (!entry) {
     // Migração inicial preserva o antigo padrão; depois, só o banco decide.
-    const initialChoice = backend.name === 'commandcode' ? 'deepseek/deepseek-v4.1-flash:low' : 'sonnet';
+    const initialChoice = backend.name === 'commandcode'
+      ? 'deepseek/deepseek-v4.1-flash:low'
+      : backend.name === 'opencode'
+        ? 'opencode/big-pickle'
+        : 'sonnet';
     entry = entryByValue.get(initialChoice) ?? featuredChoices.map((e) => entryByValue.get(choiceValue(e))).find(Boolean) ?? modelChoices[0];
     if (!modelStore.setDefault(backend.name, choiceValue(entry))) {
       const err = new Error('não consegui salvar o modelo padrão em models.db');
@@ -256,7 +262,19 @@ if (RESET_ON_START) {
   const n = store.clearAll();
   if (n > 0) logger.info(`sessões anteriores apagadas ao iniciar (${n})`);
 }
-const queue = createQueue();
+const queue = createQueue({ maxConcurrency: config.maxConcurrency });
+// Chaves de sessão com geração primária em andamento: se outro usuário mandar
+// prompt ao mesmo tempo no mesmo canal, roda em paralelo via fork/efêmera sem
+// travar na fila e sem corromper a sessão principal.
+const activeSessionKeys = new Set();
+// Pré-aquecimento em background do processo ACP e do cache de uso (elimina cold start da 1ª msg).
+if (typeof backend.warmup === 'function') {
+  void backend.warmup({ bin: config.bin, cwd: config.webDir, mode: 'web', extraPrompt: config.extraPrompt.web })
+    .catch((err) => logger.warn(`pré-aquecimento ACP falhou (${err.message}); seguirá sob demanda`));
+}
+if (backend.name === 'commandcode') {
+  getCommandCodeUsageCached({ onError: (err) => logger.warn(`não consegui consultar o uso do Command Code (${err.message})`) });
+}
 const inflight = createInflight();
 // Chaves com cancelamento pedido pelo usuário ainda na janela do batcher:
 // quando o lote fechar, é descartado em vez de gerar (ver onFlush abaixo).
@@ -1019,7 +1037,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         usage = 'Limite do plano: indisponível.';
       }
     }
-    await interaction.editReply({ embeds: [statusEmbed({ info: store.info(key), ...config.session, queued: queue.size(), waiting: batcher.size(), usageText: usage })] });
+    await interaction.editReply({ embeds: [statusEmbed({ info: store.info(key), ...config.session, queued: queue.size(), running: queue.running(), waiting: batcher.size(), usageText: usage })] });
     return;
   }
 
@@ -1405,7 +1423,7 @@ async function resolveReference(message, item) {
 // modo vision e guarda em item.images (src/images.js). Só com menção explícita
 // ao bot e autor na whitelist. Erro em uma imagem
 // vira um bloco "não foi possível analisar", e o lote segue.
-async function attachImages(item, where) {
+async function attachImages(item, where, prefetchedContext = null) {
   const { message } = item;
   if (config.images.max <= 0) return;
   const who = displayName(message);
@@ -1418,7 +1436,7 @@ async function attachImages(item, where) {
   for (const image of images) {
     logger.info({ tag: 'image-analysis', messageId: message.id, canal: where, autor: who }, `imagem recebida: ${image.name} (${image.size != null ? `${(image.size / 1e6).toFixed(1)} MB, ` : ''}${image.source}) → analisando`);
   }
-  const { full: context } = await fetchContext([item]);
+  const context = prefetchedContext ?? (await fetchContext([item])).full;
   item.images = await analyzeImages(images, {
     dir: config.imagesDir,
     fileBase: message.id,
@@ -1489,14 +1507,14 @@ async function shutdown(signal) {
   userSettingsStore.close();
   memoryStore?.close?.();
   await mcpServer?.close().catch((err) => logger.warn(`falha ao fechar o servidor MCP: ${err.message}`));
+  await Promise.resolve(backend.close?.()).catch((err) => logger.warn(`falha ao encerrar backend ${backend.name}: ${err.message}`));
   process.exit(0);
 }
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 // Monta o runtime com o adaptador MCP do backend ativo (URL tokenizada por
-// chamada). Retorna { runtime, cleanup }; cleanup apaga a config temporária e
-// solta o registro. Sem mcpServer, devolve runtime vazio e cleanup no-op.
+// chamada, sem mutar `config` global para suportar execuções paralelas).
 function runtimeWithMcp({ channel, requesterId, isAdmin, beforeId }) {
   if (!mcpServer) return { runtime: {}, cleanup: () => {} };
   const histScope = createHistoryScope({ client, channel, requesterId, isAdmin, beforeId, botId: client.user?.id });
@@ -1509,18 +1527,13 @@ function runtimeWithMcp({ channel, requesterId, isAdmin, beforeId }) {
   } : histScope;
   const registration = mcpServer.register(scope);
   const runtime = { oldMessageTools: true, mcpUrl: registration.url };
-  config.mcpUrl = registration.url;
   let dir = null;
-  if (backend.name === 'commandcode') writeMcpConfig(config.webDir, registration.url);
-  else if (backend.name === 'claude') {
+  if (backend.name === 'claude') {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-mcp-'));
     runtime.mcpConfigPath = writeClaudeMcpConfig(dir, registration.url);
-  } else if (backend.name === 'codex') runtime.mcpUrl = registration.url;
+  }
   const cleanup = () => {
     if (dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* temp já limpo */ } }
-    if (backend.name === 'commandcode') writeMcpConfig(config.webDir, null);
-    config.mcpUrl = undefined;
-    config.mcpConfigPath = undefined;
     registration.release();
   };
   return { runtime, cleanup };
@@ -1589,6 +1602,7 @@ async function memoryRunModel(promptText) {
   const res = await backend.run({
     ...backend.buildRequest({
       mode: 'web', workDir: config.webDir, extraPrompt: '', prompt: promptText,
+      noSession: true,
       model: config.model?.web ?? undefined,
       effort: config.effort?.web ?? undefined,
       runtime: {},
@@ -1610,26 +1624,42 @@ async function runMemoryAnalysis(dayISO) {
 async function processBatch(items, run, feedback = null) {
   const { signal } = run;
   if (signal.aborted) return; // cancelado enquanto esperava na fila (o ⏳ já saiu no abort)
-  // ⏳ postado quando o lote fechou (onFlush): a partir daqui é desta geração.
-  // Retorno antes de gerar (juiz, cancelamento) apaga; cota esgotada edita.
-  const early = feedback ? await feedback.take() : { placeholder: null, queued: false };
-  const dropEarly = () => void discardPlaceholder(early.placeholder);
   captureForMemory(items);
   const { message: last, target, dm = false } = items.at(-1);
   const mode = resolveMode({ guildId: last.guildId, authorId: last.author.id }, config);
   const key = sessionKey({ guildId: last.guildId, isTarget: target, mode, userId: last.author.id });
+  // Reserva síncrona (antes de qualquer await): se dois usuários chegam juntos
+  // no mesmo canal, o primeiro assume a sessão principal e o segundo dispara em
+  // paralelo via fork/efêmera sem janela de corrida.
+  const sessionBusy = activeSessionKeys.has(key);
+  const ownsPrimarySession = !sessionBusy;
+  if (ownsPrimarySession) activeSessionKeys.add(key);
+  try {
+    await processBatchOwned({ items, run, feedback, last, target, dm, mode, key, sessionBusy, ownsPrimarySession });
+  } finally {
+    if (ownsPrimarySession) activeSessionKeys.delete(key);
+  }
+}
+
+async function processBatchOwned({ items, run, feedback, last, target, dm, mode, key, sessionBusy, ownsPrimarySession }) {
+  const { signal } = run;
   const where = whereOf(last);
   const { prompt: userPrompt } = userPromptStore.getState(last.author.id);
   // (sem reset por troca de prompt: ele e o perfil entram como bloco efêmero)
   // só a whitelist pode fazer o bot marcar/responder outra pessoa
   const mentions = target ? uniqueBy(items.flatMap((i) => i.mentions ?? []), (m) => m.id) : [];
   const now = Date.now();
-  // A sessão retomada já conhece o que recebeu anteriormente. Só acrescenta
-  // as mensagens posteriores ao seu marcador neste canal (até o limite de
-  // CONTEXT.channel), evitando duplicar o contexto a cada chamada.
-  const fresh = !store.get(key) || sessionResetReason(store.info(key), config.session, now) !== null;
+  const hasSavedSession = Boolean(store.get(key));
+  const forkSession = sessionBusy && hasSavedSession && Boolean(backend.supportsForkSession);
+  const ephemeralSession = sessionBusy;
+  const fresh = (!hasSavedSession || sessionResetReason(store.info(key), config.session, now) !== null) || (ephemeralSession && !forkSession);
   const marker = contextMarkerKey(key, last.channelId);
-  const { full: fullContext, fresh: context } = await fetchContext(items, fresh ? undefined : sentUpTo.get(marker));
+  // ⏳ postado no onFlush e busca de contexto do Discord rodam em paralelo.
+  const [early, { full: fullContext, fresh: context }] = await Promise.all([
+    feedback ? feedback.take() : Promise.resolve({ placeholder: null, queued: false }),
+    fetchContext(items, fresh ? undefined : sentUpTo.get(marker)),
+  ]);
+  const dropEarly = () => void discardPlaceholder(early.placeholder);
   const forced = items.some((i) => i.replyToBot || i.mentionsBot);
   // No modo estrito, menção/reply só permite que a mensagem chegue ao modelo;
   // a própria mensagem ainda decide se há algo que mereça resposta.
@@ -1679,7 +1709,7 @@ async function processBatch(items, run, feedback = null) {
     await send(last, `Você atingiu sua cota mensal da categoria **${quota.tier}**. A cota renova no primeiro dia do próximo mês.${freeHint}`, { placeholder: early.placeholder });
     return;
   }
-  if (fresh) clearContextMarkers(key);
+  if (fresh && !ephemeralSession) clearContextMarkers(key);
 
   const typing = startTyping(last.channel);
   // A primeira chamada ao modelo pode ser a análise de uma imagem.
@@ -1707,12 +1737,10 @@ async function processBatch(items, run, feedback = null) {
     ((item.message?.attachments?.size ?? item.message?.attachments?.length ?? 0) > 0)
     || /https?:\/\/\S+\.(?:png|jpe?g|gif|webp)(?:\?\S*)?/i.test(item.content ?? ''));
   if (hasImage) progress.reportStatus('Estou analisando a imagem');
-  for (const item of items) {
-    await attachImages(item, where).catch((err) => {
-      logger.warn({ err, canal: where }, 'falha ao preparar imagens; seguindo sem elas');
-    });
-  }
-  logger.info({ canal: where, autor: displayName(last), modo: mode, mensagens: items.length, contexto: context.length, sessao: store.get(key) ?? 'nova' }, `gerando com ${entry ? choiceName(entry) : (config.model?.[mode] ?? 'padrão do CLI')}`);
+  await Promise.all(items.map((item) => attachImages(item, where, fullContext).catch((err) => {
+    logger.warn({ err, canal: where }, 'falha ao preparar imagens; seguindo sem elas');
+  })));
+  logger.info({ canal: where, autor: displayName(last), modo: mode, mensagens: items.length, contexto: context.length, sessao: forkSession ? `fork:${store.get(key)}` : ephemeralSession ? 'paralela' : (store.get(key) ?? 'nova') }, `gerando com ${entry ? choiceName(entry) : (config.model?.[mode] ?? 'padrão do CLI')}`);
   const started = Date.now();
   const requestedModel = entry?.model ?? config.model?.[mode] ?? null;
   const generationId = monitor.startGeneration({
@@ -1752,14 +1780,9 @@ async function processBatch(items, run, feedback = null) {
     progress.reportActivity(activity); // ⏳ conta o que ele está fazendo
   };
   try {
-    if (backend.name === 'commandcode') {
-      try {
-        config.commandCodeUsage = await fetchCommandCodeUsage();
-      } catch (err) {
-        config.commandCodeUsage = null;
-        logger.warn(`não consegui consultar o uso do Command Code para o contexto do modelo (${err.message})`);
-      }
-    }
+    const commandCodeUsage = backend.name === 'commandcode'
+      ? getCommandCodeUsageCached({ onError: (err) => logger.warn(`não consegui consultar o uso do Command Code em background (${err.message})`) })
+      : null;
     const sessionBefore = store.get(key);
     const prompt = buildUserMessage({
       guildName: dm ? 'conversa privada (DM)' : last.guild.name,
@@ -1768,18 +1791,17 @@ async function processBatch(items, run, feedback = null) {
       items, context, mentions,
       indexed: target,
       referenceTimestamp: last.createdTimestamp,
-      emphasizeQuote: backend.name === 'commandcode' || backend.name === 'codex',
+      emphasizeQuote: backend.name === 'commandcode' || backend.name === 'codex' || backend.name === 'opencode',
       userPrompt: undefined, forceReply,
     });
     const ephemeralContext = [userPromptBlock(userPrompt), formatProfileForPrompt(memoryStore?.getProfile(userId) ?? null)].filter(Boolean).join('\n');
-    let mcpCleanup = () => {};
+    const runtimeOverrides = { commandCodeUsage };
     if (mcpServer && mode === 'web') {
       const wired = runtimeWithMcp({ channel: last.channel, requesterId: userId, isAdmin: userId === ADMIN_USER_ID, beforeId: items[0].message.id });
-      Object.assign(config, wired.runtime);
-      mcpCleanup = wired.cleanup;
+      Object.assign(runtimeOverrides, wired.runtime);
       registration = wired;
     }
-    const res = await askWithRetry({ key, mode, prompt, store, config, backend, onEvent, signal, now, messageCount: items.length + context.length, model: entry?.model, effort: entry ? entry.effort ?? null : undefined, ephemeralContext });
+    const res = await askWithRetry({ key, mode, prompt, store, config, backend, onEvent, signal, now, messageCount: items.length + context.length, model: entry?.model, effort: entry ? entry.effort ?? null : undefined, ephemeralContext, forkSession, ephemeralSession, runtimeOverrides });
     backendSucceeded = !res.isError;
     // Limpeza única das diretivas: [responder: #n] (só vale para alvo) e
     // [reagir: ...] saem do texto postado em qualquer lote; o NO_REPLY é
@@ -1804,12 +1826,14 @@ async function processBatch(items, run, feedback = null) {
       modelSucceeded: !res.isError,
       outcome: res.isError ? 'failed' : noReply ? 'no_reply' : 'awaiting_reply',
     });
-    if (!fresh && !res.sessionReset && res.sessionId && res.sessionId !== sessionBefore) {
-      // O CLI perdeu a sessão e abriu outra só com este lote: o próximo lote
-      // precisa levar o contexto completo novamente.
-      clearContextMarkers(key);
-    } else {
-      sentUpTo.set(marker, latestMarker([...items.map((item) => item.message), ...context]));
+    if (ownsPrimarySession) {
+      if (!fresh && !res.sessionReset && res.sessionId && res.sessionId !== sessionBefore) {
+        // O CLI perdeu a sessão e abriu outra só com este lote: o próximo lote
+        // precisa levar o contexto completo novamente.
+        clearContextMarkers(key);
+      } else {
+        sentUpTo.set(marker, latestMarker([...items.map((item) => item.message), ...context]));
+      }
     }
     const elapsed = ((Date.now() - started) / 1000).toFixed(1);
     if (res.sessionReset) logger.info(`sessão reiniciada automaticamente (${res.sessionReset})`);
