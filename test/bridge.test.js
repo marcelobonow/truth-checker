@@ -98,13 +98,22 @@ test('buildUserMessage: várias mensagens numeradas, citação, e "sempre" se al
   ].join('\n'));
 });
 
-test('buildUserMessage: emphasizeQuote repete na citação que o reply não é ao bot', () => {
+test('buildUserMessage: reply a outra pessoa não ganha aviso "não a você"', () => {
   const text = buildUserMessage({
     guildName: 'S', channelName: 'c', authorName: 'a',
-    items: [{ content: 'não', replyToBot: false, mentionsBot: false, quoted: { author: 'Marcus', content: 'tu é o hyper?' } }],
-    emphasizeQuote: true,
+    items: [{ content: '@bot isso é verdade?', replyToBot: false, mentionsBot: true, quoted: { author: 'Marcus', content: 'tu é o hyper?' } }],
   });
-  assert.match(text, /^\(em resposta a Marcus, não a você: "tu é o hyper\?"\) não$/m);
+  assert.match(text, /^\(em resposta a Marcus: "tu é o hyper\?"\) @bot isso é verdade\?$/m);
+  assert.doesNotMatch(text, /não a você/);
+});
+
+test('buildUserMessage: reply à própria mensagem não é apresentado como conversa com outra pessoa', () => {
+  const text = buildUserMessage({
+    guildName: 'S', channelName: 'c', authorName: 'Marcus',
+    items: [{ content: '@bot', replyToBot: false, mentionsBot: true, quoted: { author: 'Marcus', self: true, content: 'gasta token de cached read' } }],
+  });
+  assert.match(text, /^\(em resposta a uma mensagem sua anterior: "gasta token de cached read"\) @bot$/m);
+  assert.doesNotMatch(text, /em resposta a Marcus/);
 });
 
 test('buildUserMessage: reply ao bot traz a mensagem dele citada como "sua mensagem"', () => {

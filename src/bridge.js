@@ -139,11 +139,9 @@ const formatTime = (ts) => {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 };
 
-// `emphasizeQuote`: modelos menores tomam a pergunta citada num reply a outra
-// pessoa como se fosse para o bot; repete na própria citação que não é.
 // `forceReply` pode sobrescrever o padrão de menção/reply; o modo estrito usa
 // esses sinais só como filtro de entrada, sem obrigar uma resposta.
-export function buildUserMessage({ guildName, channelName, authorName, items, context = [], mentions = [], indexed = false, referenceTimestamp = Date.now(), emphasizeQuote = false, userPrompt, forceReply = items.some((i) => i.replyToBot || i.mentionsBot), ephemeralBlocks = [] }) {
+export function buildUserMessage({ guildName, channelName, authorName, items, context = [], mentions = [], indexed = false, referenceTimestamp = Date.now(), userPrompt, forceReply = items.some((i) => i.replyToBot || i.mentionsBot), ephemeralBlocks = [] }) {
   let header = `[discord] servidor: ${guildName} | canal: #${channelName} | autor: ${authorName} | responder: ${forceReply ? 'sempre' : 'se couber'}`;
   if (indexed && mentions.length > 0) {
     header += `\npessoas citadas: ${mentions.map((m) => `${m.name} → <@${m.id}>`).join(', ')}`;
@@ -155,12 +153,13 @@ export function buildUserMessage({ guildName, channelName, authorName, items, co
   }
   // o que é do autor: anexos e descrições das imagens entram antes do texto
   const own = items.map((item) => [...(item.files ?? []).map(formatFile), ...(item.images ?? []).map(formatImage), rewriteLinks(item.content)].filter(Boolean).join(' '));
-  // citação: do próprio bot (pode ser antiga ou de outra sessão) ou de outra pessoa
+  // citação: do próprio bot (pode ser antiga ou de outra sessão), do próprio
+  // autor, ou de outra pessoa
   const quoteOf = (item) => {
     if (!item.quoted) return '';
     if (item.replyToBot) return `(em resposta à sua mensagem: "${rewriteLinks(item.quoted.content)}") `;
-    const who = emphasizeQuote ? `${item.quoted.author}, não a você` : item.quoted.author;
-    return `(em resposta a ${who}: "${rewriteLinks(item.quoted.content)}") `;
+    if (item.quoted.self) return `(em resposta a uma mensagem sua anterior: "${rewriteLinks(item.quoted.content)}") `;
+    return `(em resposta a ${item.quoted.author}: "${rewriteLinks(item.quoted.content)}") `;
   };
   const lines = items.map((item, i) => quoteOf(item) + own[i]);
   const body = lines.length === 1 ? lines[0] : lines.map((line, i) => `${i + 1}. ${line}`).join('\n');

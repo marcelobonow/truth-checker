@@ -31,6 +31,12 @@ test('systemPrompt: modos de conversa explicam o bloco de imagem', () => {
   assert.match(systemPrompt({ mode: 'full', workDir: 'x' }), /\[imagem na mensagem citada/);
 });
 
+test('systemPrompt: explica a citação própria e a exceção da menção ao bot', () => {
+  const prompt = systemPrompt({ mode: 'web' });
+  assert.match(prompt, /em resposta a uma mensagem sua anterior/);
+  assert.match(prompt, /marca você \(menção ao bot/);
+});
+
 test('systemPrompt: modos de conversa informam os formatos de documento aceitos', () => {
   const prompt = systemPrompt({ mode: 'web' });
   assert.match(prompt, /Word \.doc e \.docx/);

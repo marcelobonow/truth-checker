@@ -1393,7 +1393,8 @@ async function resolveReference(message, item) {
   try {
     const ref = await message.fetchReference();
     item.replyToBot = ref.author.id === client.user.id;
-    item.quoted = { author: displayName(ref), content: (ref.cleanContent ?? '').slice(0, 300) };
+    // reply à própria mensagem (autor citando a si mesmo): não é conversa com outra pessoa
+    item.quoted = { author: displayName(ref), self: ref.author.id === message.author.id, content: (ref.cleanContent ?? '').slice(0, 300) };
     return ref;
   } catch (err) {
     logger.warn(`mensagem referenciada inacessível (${err.message}); seguindo sem citação`);
@@ -1768,7 +1769,6 @@ async function processBatch(items, run, feedback = null) {
       items, context, mentions,
       indexed: target,
       referenceTimestamp: last.createdTimestamp,
-      emphasizeQuote: backend.name === 'commandcode' || backend.name === 'codex',
       userPrompt: undefined, forceReply,
     });
     const ephemeralContext = [userPromptBlock(userPrompt), formatProfileForPrompt(memoryStore?.getProfile(userId) ?? null)].filter(Boolean).join('\n');
