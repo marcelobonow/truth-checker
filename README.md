@@ -120,7 +120,7 @@ Codex em `src/settings.js`. Design original em
 npm install
 copy .env.example .env      # preencha DISCORD_TOKEN (e WORK_DIR)
 copy src\users.example.js src\users.js   # TARGET_USER_IDS (fica fora do git)
-notepad src\settings.js          # FULL_ACCESS_GUILD_IDS, BACKEND, JUDGE
+notepad src\settings.js          # FULL_ACCESS_GUILD_IDS, JUDGE
 notepad src\settings.codex.js   # MODEL, EFFORT se usar Codex
 notepad prompt.web.md            # persona/premissas do modo web; prompt.full.md para full
                                  # prompt.web.codex.md vale para o backend Codex
@@ -148,7 +148,7 @@ Alternativa ao Claude Code: o [Command Code](https://commandcode.ai) roda os
 mesmos prompts com modelos abertos (DeepSeek, Kimi, GLM, Qwen...).
 
 1. `npm i -g command-code` e `command-code login`.
-2. `BACKEND = 'commandcode'` em [src/settings.js](src/settings.js); modelos e
+2. `BACKEND=commandcode` no `.env`; modelos e
    esforço em [src/settings.commandcode.js](src/settings.commandcode.js)
    (ids em `command-code --list-models`).
 3. `npm start`. O bot acha o CLI pelo PATH (roda o `dist/index.mjs` do pacote
@@ -171,7 +171,7 @@ marca o uso como indisponível. O log fica sem custo estimado.
 
 1. Instale o Codex CLI e autentique com `codex login`; o comando `codex` precisa
    estar no PATH (ou configure `CODEX_BIN` no `.env`).
-2. Selecione `BACKEND = 'codex'` em [src/settings.js](src/settings.js). O
+2. Selecione `BACKEND=codex` no `.env`. A
    a lista `/model` fica em [src/settings.codex.js](src/settings.codex.js)
    e o padrão global é alterado por `/model-default`;
    GPT-6 Luna é a única opção.

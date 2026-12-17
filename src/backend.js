@@ -1,4 +1,4 @@
-// Escolha do CLI que gera as respostas (BACKEND em settings.js). Cada backend
+// Escolha do CLI que gera as respostas (BACKEND no .env). Cada backend
 // é um módulo com a mesma interface (name, buildRequest, run, describeEvent,
 // isSessionMissing, webDir, resolveBin, supportsUsage) e um settings de modelos.
 // Opcional: partialText(event) para o streaming do texto no ⏳ (hoje só o
@@ -12,7 +12,7 @@ const BACKENDS = {
 
 export async function selectBackend(name) {
   const entry = BACKENDS[name];
-  if (!entry) throw new Error(`BACKEND desconhecido em settings.js: ${JSON.stringify(name)} (válidos: ${Object.keys(BACKENDS).join(', ')})`);
+  if (!entry) throw new Error(`BACKEND desconhecido: ${JSON.stringify(name)} (válidos: ${Object.keys(BACKENDS).join(', ')})`);
   const [backend, settings] = await Promise.all([import(entry.module), import(entry.settings)]);
   return { backend, settings };
 }

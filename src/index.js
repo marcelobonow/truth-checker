@@ -33,7 +33,7 @@ import { shouldReact, markDone, markError, markCancelled, queuePosition, addExpr
 import { requestedReaction, isLaughyMessage, LAUGH_EMOJI } from './reactions.js';
 import { quotaEmbed, statusEmbed, metricsEmbed, modelListEmbed, userModelListEmbed, promptListEmbed, helpEmbed, memoriaEmbed, noticeEmbed, serversEmbed, quotaListEmbed, idEmbed, settingsSavedEmbed, memoryUpdatedEmbed, modelConfirmationEmbed, stopButtonsRow, threadButtonsRow, modelSelectMenu, threadNameFor } from './ui.js';
 import { askWithRetry, formatFriendlyError, userPromptBlock } from './bridge.js';
-import { BACKEND, TARGET_USER_IDS, TARGET_ROLE_IDS, FULL_ACCESS_GUILD_IDS, MENTION_ANYONE, MENTIONS_AND_REPLIES_ONLY, BOT_NAME_ALIASES, JUDGE, CONTEXT, SESSION, RESET_ON_START, IMAGES, FILES, MEMORY, REACTIONS } from './settings.js';
+import { TARGET_USER_IDS, TARGET_ROLE_IDS, FULL_ACCESS_GUILD_IDS, MENTION_ANYONE, MENTIONS_AND_REPLIES_ONLY, BOT_NAME_ALIASES, JUDGE, CONTEXT, SESSION, RESET_ON_START, IMAGES, FILES, MEMORY, REACTIONS } from './settings.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const env = process.env;
@@ -60,7 +60,9 @@ function required(name) {
   return env[name];
 }
 
-// CLI que gera as respostas e os modelos do backend ativo
+// CLI que gera as respostas (BACKEND no .env) e os modelos do backend ativo
+const BACKEND = env.BACKEND?.trim();
+if (!BACKEND) fatal('Faltou BACKEND no .env (claude | commandcode | codex | opencode)');
 const { backend, settings: { MODEL, EFFORT, WEB_MAX_TURNS, MODEL_CHOICES = [], MODEL_REFRESH_HOURS = 6, MODEL_MAX_OUTPUT_USD = null } } = await selectBackend(BACKEND).catch(fatal);
 // Modelos que os usuários podem escolher (/model). O valor da escolha (o que o
 // Discord devolve e o banco guarda) é "model" ou "model:effort", permitindo o

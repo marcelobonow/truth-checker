@@ -1,4 +1,4 @@
-// Modelos do backend Codex CLI. A seleção de backend fica em src/settings.js.
+// Modelos do backend Codex CLI. A seleção de backend fica em BACKEND no .env.
 
 export const MODEL = {
   // O padrão web/full fica no models.db (/model-default).

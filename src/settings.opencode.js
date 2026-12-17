@@ -1,4 +1,4 @@
-// Modelos do backend OpenCode (BACKEND = 'opencode' em settings.js).
+// Modelos do backend OpenCode (BACKEND = 'opencode' no .env).
 // Ids no formato `provider/model` de `opencode models` (ex.: opencode/big-pickle,
 // opencode/minimax-m2.5-free, openrouter/qwen/qwen3-coder:free). null = padrão do CLI.
 

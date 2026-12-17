@@ -1,4 +1,4 @@
-// Modelos do backend Command Code (BACKEND = 'commandcode' em settings.js).
+// Modelos do backend Command Code (BACKEND = 'commandcode' no .env).
 // Ids completos, como em `command-code --list-models` (ex.: deepseek/deepseek-v4.1-flash,
 // moonshotai/kimi-k3, zai-org/glm-5.3). null = padrão do CLI.
 

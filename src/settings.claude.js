@@ -1,4 +1,4 @@
-// Modelos do backend Claude Code (BACKEND = 'claude' em settings.js).
+// Modelos do backend Claude Code (BACKEND = 'claude' no .env).
 
 // Modelos auxiliares; o padrão web/full fica no models.db (/model-default).
 export const MODEL = {
