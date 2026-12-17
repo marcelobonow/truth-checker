@@ -13,11 +13,13 @@ import { spawn } from 'node:child_process';
 // texto ou de raciocínio) reinicia a contagem. Um modelo que segue pensando ou
 // escrevendo não é cortado por ele; um que travou é, sem esperar o teto
 // absoluto. O erro tem `code: 'IDLE_TIMEOUT'`.
-export function runCli({ prompt, args, cwd, bin, timeoutMs = 600_000, idleTimeoutMs = 0, onEvent = () => { }, signal, parseResult, parseLine, label, resultOnFailure = false }, spawnImpl = spawn) {
+export function runCli({ prompt, args, cwd, bin, env, timeoutMs = 600_000, idleTimeoutMs = 0, onEvent = () => { }, signal, parseResult, parseLine, label, resultOnFailure = false }, spawnImpl = spawn) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(abortError());
     const [file, fileArgs] = /\.m?js$/i.test(bin) ? [process.execPath, [bin, ...args]] : [bin, args];
-    const child = spawnImpl(file, fileArgs, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const spawnOpts = { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true };
+    if (env) spawnOpts.env = env;
+    const child = spawnImpl(file, fileArgs, spawnOpts);
     let stdout = '';
     let stderr = '';
     let settled = false;

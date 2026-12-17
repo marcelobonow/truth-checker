@@ -588,6 +588,23 @@ test('askClaude com backend commandcode: a mensagem do claude não conta como se
   assert.equal(runner.calls.length, 1);
 });
 
+test('askClaude com forkSession: passa --fork-session e runtimeOverrides sem sobrescrever a sessão principal nem config', async () => {
+  const store = memoryStore();
+  store.set('g', 'principal');
+  const runner = stubRunner(() => ok('forked_id'));
+  await askClaude({
+    key: 'g', mode: 'web', prompt: 'oi', store, config, backend: commandcode, runner,
+    forkSession: true,
+    runtimeOverrides: { mcpUrl: 'http://127.0.0.1:4000/mcp/tok', oldMessageTools: true },
+  });
+  const call = runner.calls[0];
+  assert.ok(call.args.includes('--resume'));
+  assert.ok(call.args.includes('--fork-session'));
+  assert.equal(call.mcpUrl, 'http://127.0.0.1:4000/mcp/tok');
+  assert.equal(store.get('g'), 'principal', 'sessão principal não pode ser sobrescrita pelo fork');
+  assert.equal(config.mcpUrl, undefined, 'config global não deve ser mutado');
+});
+
 
 test('parseDirective: preâmbulo antes da diretiva é descartado (modelos que anunciam o que vão fazer)', () => {
   const out = parseDirective('Final result: a resposta para postar em reply ao Reds (#16):\n\n[responder: #16] ad machina kkkk aceito, reds.');

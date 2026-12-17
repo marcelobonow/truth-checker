@@ -91,7 +91,7 @@ export function sessionKey({ guildId, isTarget, mode, userId }) {
 // inatividade, para decidir se vale a pena `/reset` antes de continuar.
 // `queued` (opcional): gerações na fila serial, contando a em andamento;
 // `waiting` (opcional): lotes ainda na janela de silêncio, antes de entrar na fila.
-export function formatStatus(info, { maxMessages, maxContextTokens, queued, waiting }, now = Date.now()) {
+export function formatStatus(info, { maxMessages, maxContextTokens, queued, waiting, running }, now = Date.now()) {
   let text;
   if (!info) {
     text = 'Online. Nenhuma sessão ativa neste servidor.';
@@ -103,7 +103,8 @@ export function formatStatus(info, { maxMessages, maxContextTokens, queued, wait
     text = `Online. Sessão: ${info.messages}${limit} mensagens, ${tokens}, inativa há ${idleMin}min.`;
   }
   if (queued == null) return text;
-  const fila = queued === 0 ? 'Fila: vazia' : `Fila: ${queued} ${queued === 1 ? 'geração' : 'gerações'} (1 em andamento)`;
+  const active = running != null ? Math.min(queued, Math.max(1, running)) : 1;
+  const fila = queued === 0 ? 'Fila: vazia' : `Fila: ${queued} ${queued === 1 ? 'geração' : 'gerações'} (${active} em andamento)`;
   const espera = waiting > 0 ? `; ${waiting} ${waiting === 1 ? 'lote' : 'lotes'} esperando fechar` : '';
   return `${text} ${fila}${espera}.`;
 }
@@ -249,17 +250,19 @@ export function sessionResetReason(info, { maxMessages, maxContextTokens = 0, id
 // `model` (escolha do usuário, /model) sobrepõe o modelo do config; `effort`
 // idem para o esforço (a escolha pode fixar um por modelo; null = sem --effort,
 // mesmo com EFFORT do modo setado).
-export async function askClaude({ key, mode, prompt, store, config, backend = claude, runner = backend.run, onEvent, messageCount = 0, now = Date.now(), signal, model, effort, ephemeralContext }) {
+export async function askClaude({ key, mode, prompt, store, config, backend = claude, runner = backend.run, onEvent, messageCount = 0, now = Date.now(), signal, model, effort, ephemeralContext, forkSession = false, ephemeralSession = false, runtimeOverrides = null }) {
   const cwd = mode === 'full' ? config.workDir : config.webDir;
-  const sessionReset = config.session ? sessionResetReason(store.info?.(key), config.session, now) : null;
+  const isEphemeral = Boolean(ephemeralSession || forkSession);
+  const sessionReset = !isEphemeral && config.session ? sessionResetReason(store.info?.(key), config.session, now) : null;
   if (sessionReset) store.clear(key);
   let attempt = 0;
-  const run = (sessionId) => {
+  const run = (sessionId, useFork = false) => {
     const attemptNumber = ++attempt;
     return runner({
       ...backend.buildRequest({
         mode,
         sessionId,
+        forkSession: useFork,
         workDir: cwd,
         extraPrompt: config.extraPrompt?.[mode],
         model: model ?? config.model?.[mode],
@@ -270,10 +273,10 @@ export async function askClaude({ key, mode, prompt, store, config, backend = cl
           messages: sessionId ? (store.info?.(key)?.messages ?? 0) : 0,
           messageCount,
           sessionLimits: config.session,
-          commandCodeUsage: config.commandCodeUsage ?? null,
-          oldMessageTools: config.oldMessageTools ?? false,
-          mcpUrl: config.mcpUrl,
-          mcpConfigPath: config.mcpConfigPath,
+          commandCodeUsage: runtimeOverrides?.commandCodeUsage ?? config.commandCodeUsage ?? null,
+          oldMessageTools: runtimeOverrides?.oldMessageTools ?? config.oldMessageTools ?? false,
+          mcpUrl: runtimeOverrides?.mcpUrl ?? config.mcpUrl,
+          mcpConfigPath: runtimeOverrides?.mcpConfigPath ?? config.mcpConfigPath,
           ephemeralContext,
         },
         prompt,
@@ -287,17 +290,18 @@ export async function askClaude({ key, mode, prompt, store, config, backend = cl
     });
   };
 
-  const sessionId = store.get(key);
+  const sessionId = ephemeralSession && !forkSession ? undefined : store.get(key);
+  const canFork = Boolean(forkSession && sessionId);
   let result;
   try {
-    result = await run(sessionId);
+    result = await run(sessionId, canFork);
   } catch (err) {
     if (err.name === 'AbortError' || !sessionId || !backend.isSessionMissing(err)) throw err;
-    store.clear(key);
-    result = await run(undefined);
+    if (!isEphemeral) store.clear(key);
+    result = await run(undefined, false);
   }
 
-  if (result.sessionId) {
+  if (result.sessionId && !isEphemeral) {
     store.set(key, result.sessionId);
     store.touch?.(key, messageCount, now, result.contextTokens);
   }

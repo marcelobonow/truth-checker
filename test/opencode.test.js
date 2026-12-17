@@ -1,0 +1,206 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import * as oc from '../src/opencode.js';
+
+const FAKE = path.resolve('test/fake-opencode.js');
+const fakeSpawn = (bin, args, opts) => spawn(process.execPath, [FAKE, ...args], opts);
+
+function flagValue(args, flag) {
+  const i = args.indexOf(flag);
+  return i === -1 ? undefined : args[i + 1];
+}
+
+test('webDir, resolveBin, resolveTransport e metadados básicos do backend opencode', () => {
+  assert.equal(oc.name, 'opencode');
+  assert.equal(oc.supportsUsage, false);
+  assert.equal(oc.webDir('C:/bot'), path.join('C:/bot', 'opencode', 'web'));
+  assert.equal(oc.resolveBin({}), 'opencode');
+  assert.equal(oc.resolveBin({ OPENCODE_BIN: '/usr/local/bin/opencode' }), '/usr/local/bin/opencode');
+  assert.equal(oc.resolveTransport({}), 'acp');
+  assert.equal(oc.resolveTransport({ OPENCODE_TRANSPORT: 'cli' }), 'cli');
+  assert.equal(oc.resolveTransport({ OPENCODE_TRANSPORT: 'ACP' }), 'acp');
+});
+
+test('buildRequest e buildOpencodeConfig montam args, permissões e MCP por modo', () => {
+  const web = oc.buildRequest({
+    mode: 'web',
+    prompt: 'oi',
+    model: 'opencode/big-pickle',
+    effort: 'low',
+    sessionId: 'ses_1',
+    runtime: { mcpUrl: 'http://127.0.0.1:4000/mcp/tok', oldMessageTools: true },
+  });
+  assert.deepEqual(web.args.slice(0, 3), ['run', '--format', 'json']);
+  assert.equal(flagValue(web.args, '-m'), 'opencode/big-pickle');
+  assert.equal(flagValue(web.args, '--variant'), 'low');
+  assert.equal(flagValue(web.args, '-s'), 'ses_1');
+  assert.equal(web.mcpUrl, 'http://127.0.0.1:4000/mcp/tok');
+  assert.ok(web.prompt.includes('mcp__discord__history_list'));
+
+  const webCfg = oc.buildOpencodeConfig({ mode: 'web', instructionFile: '/tmp/i.md', mcpUrl: web.mcpUrl });
+  assert.equal(webCfg.permission['*'], 'deny');
+  assert.equal(webCfg.permission.webfetch, 'allow');
+  assert.equal(webCfg.permission.websearch, 'allow');
+  assert.equal(webCfg.mcp.discord.url, 'http://127.0.0.1:4000/mcp/tok');
+
+  const fullCfg = oc.buildOpencodeConfig({ mode: 'full', mcpUrl: 'http://ignored' });
+  assert.deepEqual(fullCfg.permission, { '*': 'allow' });
+  assert.equal(fullCfg.mcp, undefined);
+
+  const vision = oc.buildRequest({ mode: 'vision', prompt: 'descreva', sessionId: 'ses_1', imageFile: '/tmp/a.png' });
+  assert.ok(!vision.args.includes('-s'));
+  assert.equal(flagValue(vision.args, '-f'), '/tmp/a.png');
+  assert.deepEqual(oc.buildOpencodeConfig({ mode: 'vision' }).permission, { '*': 'deny', read: 'allow' });
+});
+
+test('parseResult extrai texto final, sessionId, turnos, tokens e cache do NDJSON do CLI', () => {
+  const out = [
+    JSON.stringify({ type: 'step_start', sessionID: 'ses_abc', part: { type: 'step-start' } }),
+    JSON.stringify({ type: 'text', sessionID: 'ses_abc', part: { type: 'text', text: 'vou buscar' } }),
+    JSON.stringify({ type: 'tool_use', sessionID: 'ses_abc', part: { tool: 'websearch', state: { status: 'completed', input: { query: 'x' } } } }),
+    JSON.stringify({ type: 'step_finish', sessionID: 'ses_abc', part: { reason: 'tool-calls', tokens: { input: 500, output: 10, cache: { read: 200, write: 50 } }, cost: 0 } }),
+    JSON.stringify({ type: 'step_start', sessionID: 'ses_abc', part: { type: 'step-start' } }),
+    JSON.stringify({ type: 'text', sessionID: 'ses_abc', part: { type: 'text', text: 'resposta final' } }),
+    JSON.stringify({ type: 'step_finish', sessionID: 'ses_abc', part: { reason: 'stop', tokens: { input: 1000, output: 30, cache: { read: 700, write: 0 } }, cost: 0 } }),
+  ].join('\n');
+  const res = oc.parseResult(out);
+  assert.equal(res.text, 'resposta final');
+  assert.equal(res.sessionId, 'ses_abc');
+  assert.equal(res.numTurns, 2);
+  assert.equal(res.contextTokens, 1700);
+  assert.equal(res.tokenUsage.length, 2);
+  assert.equal(res.tokenUsage[1].cacheReadInputTokens, 700);
+  assert.equal(res.costUsd, 0);
+});
+
+test('describeEvent e partialText funcionam tanto para CLI quanto para ACP', () => {
+  // CLI
+  assert.equal(oc.describeEvent({ type: 'reasoning' }), 'pensando');
+  assert.equal(oc.describeEvent({ type: 'tool_use', part: { tool: 'websearch', state: { input: { query: 'node' } } } }), 'procurando na web: "node"');
+  assert.equal(oc.describeEvent({ type: 'tool_use', part: { tool: 'discord_history_list', state: { input: { query: 'oi' } } } }), 'lendo mensagens antigas: "oi"');
+  assert.equal(oc.describeEvent({ type: 'text', part: { text: 'olá' } }), 'gerando resposta');
+  assert.equal(oc.partialText({ type: 'step_start' }), '');
+  assert.equal(oc.partialText({ type: 'text', part: { text: 'olá' } }), 'olá');
+
+  // ACP
+  assert.equal(oc.describeEvent({ type: 'acp_update', update: { sessionUpdate: 'agent_thought_chunk' } }), 'pensando');
+  assert.equal(oc.describeEvent({ type: 'acp_update', update: { sessionUpdate: 'tool_call', name: 'webfetch', rawInput: { url: 'https://a.b' } } }), 'lendo página: https://a.b');
+  assert.equal(oc.partialText({ type: 'acp_message_start' }), '');
+  assert.equal(oc.partialText({ type: 'acp_text', text: 'prévia' }), 'prévia');
+});
+
+test('parseListedModels e listModels identificam modelos free e agrupam por provedor', async () => {
+  const execFake = (file, args, opts, cb) => cb(null, 'opencode/big-pickle\nopencode/minimax-m2.5-free\nopenrouter/qwen/qwen3:free\nanthropic/claude-sonnet-4-5\n');
+  const { models, catalogFound } = await oc.listModels({ bin: 'opencode' }, execFake);
+  assert.equal(catalogFound, true);
+  assert.equal(models.length, 4);
+  const free = models.find((m) => m.id === 'opencode/minimax-m2.5-free');
+  assert.equal(free.inputCost, 0);
+  assert.equal(free.outputCost, 0);
+  assert.equal(free.group, 'opencode');
+  assert.match(free.label, /\[free\]/);
+  const paid = models.find((m) => m.id === 'anthropic/claude-sonnet-4-5');
+  assert.equal(paid.inputCost, null);
+  assert.equal(paid.group, 'anthropic');
+});
+
+test('run (CLI): passa prompt por stdin, configura MCP/permissões via OPENCODE_CONFIG_CONTENT e parseia resultado', async () => {
+  const events = [];
+  const req = oc.buildRequest({
+    mode: 'web',
+    prompt: 'olá cli',
+    model: 'opencode/big-pickle',
+    runtime: { mcpUrl: 'http://127.0.0.1:4000/mcp/123', oldMessageTools: true },
+    transport: 'cli',
+  });
+  const res = await oc.run({ ...req, cwd: process.cwd(), bin: 'opencode', timeoutMs: 5000, onEvent: (e) => events.push(e) }, fakeSpawn);
+  assert.equal(res.sessionId, 'ses_cli_new');
+  assert.match(res.text, /cli-echo:.*olá cli.*mcp=true \| perm=deny/s);
+  assert.equal(res.contextTokens, 3500);
+  assert.ok(events.some((e) => e.type === 'tool_use'));
+});
+
+test('run (CLI): sessão inexistente rejeita e isSessionMissing reconhece', async () => {
+  process.env.FAKE_OPENCODE_NO_SESSION = '1';
+  try {
+    const req = oc.buildRequest({ mode: 'web', prompt: 'oi', sessionId: 'ses_missing', transport: 'cli' });
+    await assert.rejects(
+      oc.run({ ...req, cwd: process.cwd(), bin: 'opencode', timeoutMs: 5000 }, fakeSpawn),
+      (err) => oc.isSessionMissing(err),
+    );
+  } finally {
+    delete process.env.FAKE_OPENCODE_NO_SESSION;
+  }
+});
+
+test('run (ACP): reutiliza o processo persistente (mesmo PID), faz streaming e aplica permissões por modo', async (t) => {
+  t.after(() => oc.close());
+
+  const events1 = [];
+  const req1 = oc.buildRequest({
+    mode: 'web',
+    prompt: 'primeira pergunta __ASK_PERM_WEBFETCH__',
+    model: 'opencode/minimax-m2.5-free',
+    runtime: { mcpUrl: 'http://127.0.0.1:4000/mcp/a', oldMessageTools: true },
+    transport: 'acp',
+  });
+  const r1 = await oc.run({ ...req1, cwd: process.cwd(), bin: 'opencode', timeoutMs: 5000, onEvent: (e) => events1.push(e) }, fakeSpawn);
+  assert.equal(r1.sessionId, 'ses_acp_1');
+  assert.match(r1.text, /model=opencode\/minimax-m2\.5-free \| mcp=1 \| perm=allow_once/);
+  assert.equal(r1.contextTokens, 1200);
+  assert.equal(r1.tokenUsage[0].cacheReadInputTokens, 800);
+  assert.ok(events1.some((e) => e.type === 'acp_text'));
+  const pid1 = /pid=(\d+)/.exec(r1.text)?.[1];
+  assert.ok(pid1);
+
+  // Segunda chamada na mesma sessão web deve reutilizar o mesmo processo ACP (mesmo PID)
+  // e rejeitar bash no modo web.
+  const req2 = oc.buildRequest({
+    mode: 'web',
+    prompt: 'segunda pergunta __ASK_PERM_BASH__',
+    model: 'opencode/minimax-m2.5-free',
+    sessionId: r1.sessionId,
+    transport: 'acp',
+  });
+  const r2 = await oc.run({ ...req2, cwd: process.cwd(), bin: 'opencode', timeoutMs: 5000 }, fakeSpawn);
+  const pid2 = /pid=(\d+)/.exec(r2.text)?.[1];
+  assert.equal(pid2, pid1, 'processo ACP deveria permanecer quente entre chamadas');
+  assert.match(r2.text, /perm=reject_once/);
+
+  // No modo full, bash é aprovado automaticamente.
+  const reqFull = oc.buildRequest({
+    mode: 'full',
+    prompt: 'rodar __ASK_PERM_BASH__',
+    transport: 'acp',
+  });
+  const rFull = await oc.run({ ...reqFull, cwd: process.cwd(), bin: 'opencode', timeoutMs: 5000 }, fakeSpawn);
+  assert.match(rFull.text, /perm=allow_once/);
+});
+
+test('run (ACP): sessão inexistente em session/load é reconhecida por isSessionMissing', async (t) => {
+  t.after(() => oc.close());
+  const req = oc.buildRequest({ mode: 'web', prompt: 'oi', sessionId: 'ses_missing', transport: 'acp' });
+  await assert.rejects(
+    oc.run({ ...req, cwd: process.cwd(), bin: 'opencode', timeoutMs: 5000 }, fakeSpawn),
+    (err) => oc.isSessionMissing(err),
+  );
+});
+
+test('run (ACP): idleTimeoutMs interrompe com IDLE_TIMEOUT e abort rejeita com AbortError', async (t) => {
+  t.after(() => oc.close());
+  const reqIdle = oc.buildRequest({ mode: 'web', prompt: '__HANG__', transport: 'acp' });
+  await assert.rejects(
+    oc.run({ ...reqIdle, cwd: process.cwd(), bin: 'opencode', timeoutMs: 5000, idleTimeoutMs: 80 }, fakeSpawn),
+    (err) => err.code === 'IDLE_TIMEOUT',
+  );
+
+  const ac = new AbortController();
+  const reqAbort = oc.buildRequest({ mode: 'web', prompt: '__HANG__', transport: 'acp' });
+  setTimeout(() => ac.abort(), 50);
+  await assert.rejects(
+    oc.run({ ...reqAbort, cwd: process.cwd(), bin: 'opencode', timeoutMs: 5000, signal: ac.signal }, fakeSpawn),
+    (err) => err.name === 'AbortError',
+  );
+});

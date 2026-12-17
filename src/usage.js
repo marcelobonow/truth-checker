@@ -57,6 +57,25 @@ const PLAN_MONTHLY_CREDITS = {
   'teams-pro': 40,
 };
 let commandCodeCache = null;
+let commandCodeInflight = null;
+
+// Stale-while-revalidate: devolve o uso em cache imediatamente (0 ms na trilha
+// crítica da mensagem) e dispara uma atualização em background se estiver velho.
+export function getCommandCodeUsageCached({ refreshMs = COMMANDCODE_CACHE_MS, onError } = {}) {
+  const now = Date.now();
+  const stale = !commandCodeCache || now - commandCodeCache.fetchedAt >= refreshMs;
+  if (stale && !commandCodeInflight) {
+    commandCodeInflight = fetchCommandCodeUsage()
+      .catch((err) => {
+        onError?.(err);
+        return null;
+      })
+      .finally(() => {
+        commandCodeInflight = null;
+      });
+  }
+  return commandCodeCache;
+}
 
 function readCommandCodeApiKey(file = COMMANDCODE_AUTH) {
   const apiKey = JSON.parse(fs.readFileSync(file, 'utf8')).apiKey;

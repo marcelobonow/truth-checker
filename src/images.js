@@ -157,12 +157,12 @@ export async function describeImage({ file, hint = '', context = [], backend, co
   }
 }
 
-// Baixa e descreve cada imagem, em sequência. Devolve um resultado por imagem:
-// { source, name, description } ou { source, name, error } (o modelo fica
-// sabendo que havia uma imagem que não deu para ler).
+// Baixa e descreve as imagens em paralelo (reduz a latência pela metade com 2+
+// imagens). Devolve um resultado por imagem na mesma ordem: { source, name,
+// description } ou { source, name, error } (o modelo fica sabendo que havia uma
+// imagem que não deu para ler).
 export async function analyzeImages(images, { dir, fileBase, hint, context = [], backend, config, fetchImpl, monitor = null, analyzedMessageCount = 1, onResult = () => { } }) {
-  const results = [];
-  for (const [i, image] of images.entries()) {
+  const entries = await Promise.all(images.map(async (image, i) => {
     const started = Date.now();
     let result;
     try {
@@ -172,10 +172,10 @@ export async function analyzeImages(images, { dir, fileBase, hint, context = [],
     } catch (err) {
       result = { source: image.source, name: image.name, error: err.message };
     }
-    onResult(result, (Date.now() - started) / 1000);
-    results.push(result);
-  }
-  return results;
+    return { result, seconds: (Date.now() - started) / 1000 };
+  }));
+  for (const { result, seconds } of entries) onResult(result, seconds);
+  return entries.map((e) => e.result);
 }
 
 // Bloco que entra na mensagem nova no lugar da imagem.

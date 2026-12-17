@@ -68,3 +68,27 @@ test('onAhead que lança não trava a fila', async () => {
   const second = queue.add(async () => 2, { onAhead: () => { throw new Error('boom'); } });
   assert.deepEqual(await Promise.all([first, second]), [1, 2]);
 });
+
+test('maxConcurrency > 1 roda tarefas em paralelo e enfileira só além do limite', async () => {
+  const queue = createQueue({ maxConcurrency: 2 });
+  const seen = { a: [], b: [], c: [] };
+  let releaseA;
+  let releaseB;
+  const started = [];
+  const a = queue.add(() => { started.push('a'); return new Promise((r) => (releaseA = r)); }, { onAhead: (n) => seen.a.push(n) });
+  const b = queue.add(() => { started.push('b'); return new Promise((r) => (releaseB = r)); }, { onAhead: (n) => seen.b.push(n) });
+  const c = queue.add(async () => { started.push('c'); return 'c'; }, { onAhead: (n) => seen.c.push(n) });
+  await sleep(0);
+  assert.deepEqual(started, ['a', 'b']);
+  assert.equal(queue.running(), 2);
+  assert.equal(queue.size(), 3);
+  assert.deepEqual(seen, { a: [0], b: [0], c: [1] });
+  releaseA('a');
+  await a;
+  await sleep(0);
+  assert.deepEqual(started, ['a', 'b', 'c']);
+  releaseB('b');
+  await Promise.all([b, c]);
+  assert.equal(queue.running(), 0);
+  assert.equal(queue.size(), 0);
+});

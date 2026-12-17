@@ -4,6 +4,7 @@ import { selectBackend } from '../src/backend.js';
 import * as claude from '../src/claude.js';
 import * as commandcode from '../src/commandcode.js';
 import * as codex from '../src/codex.js';
+import * as opencode from '../src/opencode.js';
 
 test('selectBackend devolve o módulo do backend e o settings de modelos correspondente', async () => {
   const c = await selectBackend('claude');
@@ -17,14 +18,17 @@ test('selectBackend devolve o módulo do backend e o settings de modelos corresp
   assert.equal(cx.backend, codex);
   assert.equal(cx.settings.MODEL.vision, 'gpt-6-luna');
   assert.deepEqual(cx.settings.MODEL_CHOICES.map((entry) => entry.model), ['gpt-6-luna']);
+  const oc = await selectBackend('opencode');
+  assert.equal(oc.backend, opencode);
+  assert.ok(oc.settings.MODEL_CHOICES.some((entry) => /opencode\//.test(entry.model)));
 });
 
 test('selectBackend: nome inválido lista os válidos', async () => {
-  await assert.rejects(selectBackend('inexistente'), /claude.*commandcode.*codex/);
+  await assert.rejects(selectBackend('inexistente'), /claude.*commandcode.*codex.*opencode/);
 });
 
 test('todos os settings de backend exportam a mesma forma', async () => {
-  for (const name of ['claude', 'commandcode', 'codex']) {
+  for (const name of ['claude', 'commandcode', 'codex', 'opencode']) {
     const { settings } = await selectBackend(name);
     // MODEL_REFRESH_HOURS e MODEL_MAX_OUTPUT_USD só existem em backends com lista dinâmica (listModels).
     assert.deepEqual(Object.keys(settings).filter((key) => !['MODEL_REFRESH_HOURS', 'MODEL_MAX_OUTPUT_USD'].includes(key)).sort(), ['EFFORT', 'MODEL', 'MODEL_CHOICES', 'WEB_MAX_TURNS']);

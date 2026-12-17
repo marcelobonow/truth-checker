@@ -7,6 +7,7 @@ const BACKENDS = {
   claude: { module: './claude.js', settings: './settings.claude.js' },
   commandcode: { module: './commandcode.js', settings: './settings.commandcode.js' },
   codex: { module: './codex.js', settings: './settings.codex.js' },
+  opencode: { module: './opencode.js', settings: './settings.opencode.js' },
 };
 
 export async function selectBackend(name) {

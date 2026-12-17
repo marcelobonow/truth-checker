@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import * as claude from '../src/claude.js';
 import * as commandcode from '../src/commandcode.js';
 import * as codex from '../src/codex.js';
+import * as opencode from '../src/opencode.js';
 import { askClaude } from '../src/bridge.js';
 import { WEB_MAX_TURNS } from '../src/settings.commandcode.js';
 
-for (const backend of [claude, commandcode, codex]) {
+for (const backend of [claude, commandcode, codex, opencode]) {
   for (const mode of ['web', 'full', 'vision']) test(`${backend.name}/${mode}: metadados precedem o pedido e respeitam as flags`, () => {
     const request = backend.buildRequest({ mode, prompt: 'pedido original', model: 'modelo escolhido', effort: 'high', maxTurns: 10 });
     assert.ok(request.prompt.startsWith('[ambiente de execução'));
@@ -52,4 +53,13 @@ test('Command Code explica teto de turnos e estimativa de buscas web sem inventa
   assert.match(prompt, /até aproximadamente 5 por resposta/);
   assert.match(prompt, /Isso é uma estimativa, não um contador separado/);
   assert.match(prompt, /não diga que desconhece um valor presente aqui/);
+});
+
+test('prefixo estático vem antes dos contadores dinâmicos para maximizar prompt cache', () => {
+  const a = commandcode.buildRequest({ mode: 'web', prompt: 'oi', model: 'm', runtime: { contextTokens: 1000, messages: 2, messageCount: 1 } }).prompt;
+  const b = commandcode.buildRequest({ mode: 'web', prompt: 'oi', model: 'm', runtime: { contextTokens: 9000, messages: 20, messageCount: 5 } }).prompt;
+  const idxStatic = a.indexOf('Janela máxima de contexto do modelo:');
+  const idxDynamic = a.indexOf('Contexto atual:');
+  assert.ok(idxStatic > 0 && idxDynamic > idxStatic, 'contadores dinâmicos devem ficar depois dos campos estáticos');
+  assert.equal(a.slice(0, idxDynamic), b.slice(0, idxDynamic), 'prefixo até o primeiro campo dinâmico deve ser idêntico');
 });
