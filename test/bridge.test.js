@@ -909,7 +909,16 @@ test('buildUserMessage: mensagem só com imagem (sem texto) fica só com o bloco
   assert.match(text, /a última: "\[imagem anexada "a.png": Gato.\]"/);
 });
 
-import { streamingPreview, IDLE_ERROR_MESSAGE } from '../src/bridge.js';
+import {
+  streamingPreview,
+  IDLE_ERROR_MESSAGE,
+  FREE_LIMIT_ERROR_MESSAGE,
+  RATE_LIMIT_ERROR_MESSAGE,
+  AUTH_ERROR_MESSAGE,
+  MODEL_UNAVAILABLE_ERROR_MESSAGE,
+  TIMEOUT_ERROR_MESSAGE,
+  isFreeLimitError,
+} from '../src/bridge.js';
 
 test('streamingPreview: texto parcial sem diretivas; segura colchete aberto e NO_REPLY chegando', () => {
   assert.equal(streamingPreview('Olá, tudo bem'), 'Olá, tudo bem');
@@ -939,4 +948,34 @@ test('IDLE_TIMEOUT: não é repetido e tem mensagem amigável própria, sem erro
   assert.equal(formatFriendlyError(idle), IDLE_ERROR_MESSAGE);
   assert.doesNotMatch(IDLE_ERROR_MESSAGE, /command-code|IDLE_TIMEOUT|120/);
   assert.equal(formatFriendlyError(new Error('outra')), GENERIC_ERROR_MESSAGE);
+});
+
+test('provider.free-limit: não é repetido e explica claramente o limite do plano gratuito (com tempo de espera)', () => {
+  const acpErr = Object.assign(
+    new Error('opencode ACP erro (-32603): Internal error: Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.'),
+    { code: -32603, data: { service: 'session', errorName: 'provider.free-limit', status: 429, retryAfterMs: 3_887_000 } },
+  );
+  assert.equal(isFreeLimitError(acpErr), true);
+  assert.equal(isTransientError(acpErr), false);
+  const msg = formatFriendlyError(acpErr);
+  assert.match(msg, /plano gratuito/i);
+  assert.match(msg, /~1 h 5 min/);
+  assert.match(msg, /\/model/);
+  assert.doesNotMatch(msg, /opencode|-32603|provider\.free-limit/);
+
+  const textOnly = new Error('Free usage limit reached');
+  assert.equal(isFreeLimitError(textOnly), true);
+  assert.equal(isTransientError(textOnly), false);
+  assert.equal(formatFriendlyError(textOnly), FREE_LIMIT_ERROR_MESSAGE);
+});
+
+test('formatFriendlyError classifica rate limit, autenticação, modelo indisponível e timeout', () => {
+  assert.equal(formatFriendlyError(Object.assign(new Error('HTTP 429 Too Many Requests'), { code: 429 })), RATE_LIMIT_ERROR_MESSAGE);
+  assert.match(
+    formatFriendlyError(Object.assign(new Error('rate limited'), { data: { status: 429, retryAfterMs: 120_000 } })),
+    /~2 min/,
+  );
+  assert.equal(formatFriendlyError(Object.assign(new Error('Invalid API key'), { data: { status: 401 } })), AUTH_ERROR_MESSAGE);
+  assert.equal(formatFriendlyError(new Error('Model not found: foo/bar')), MODEL_UNAVAILABLE_ERROR_MESSAGE);
+  assert.equal(formatFriendlyError(new Error('opencode ACP excedeu o tempo limite de 600000 ms')), TIMEOUT_ERROR_MESSAGE);
 });

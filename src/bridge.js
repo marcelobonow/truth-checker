@@ -315,11 +315,66 @@ export const GENERIC_ERROR_MESSAGE = '⚠️ Deu um erro ao gerar a resposta. Te
 
 export const IDLE_ERROR_MESSAGE = '⚠️ O modelo parou de responder no meio da geração e eu interrompi para não segurar a fila. Tente de novo; se repetir, escolha outro modelo no `/model`.';
 
+export const FREE_LIMIT_ERROR_MESSAGE = '⚠️ Esse modelo atingiu o limite de uso do plano gratuito. Escolha outro modelo no `/model` ou tente novamente mais tarde.';
+
+export const RATE_LIMIT_ERROR_MESSAGE = '⚠️ O provedor do modelo atingiu o limite temporário de uso (rate limit). Tente novamente em instantes ou troque de modelo no `/model`.';
+
+export const AUTH_ERROR_MESSAGE = '⚠️ Falha de autenticação no provedor do modelo. Avise um admin para verificar o login/chave ou escolha outro modelo no `/model`.';
+
+export const MODEL_UNAVAILABLE_ERROR_MESSAGE = '⚠️ O modelo selecionado não está disponível no momento. Escolha outro modelo no `/model`.';
+
+export const TIMEOUT_ERROR_MESSAGE = '⚠️ O modelo demorou tempo demais para responder e a requisição expirou. Tente de novo ou escolha outro modelo no `/model`.';
+
+const FREE_LIMIT_RE = /provider\.free-limit|free\s+(usage\s+)?limit(\s+reached)?|free[-\s_]?tier\s+limit/i;
+const RATE_LIMIT_RE = /rate[-\s_]?limit|too\s+many\s+requests|quota\s+exceeded|usage\s+limit|credit\s+balance|insufficient[_\s]+quota/i;
+const AUTH_ERROR_RE = /\bunauthorized\b|invalid\s+api\s+key|authentication\s+failed|not\s+authenticated/i;
+const MODEL_UNAVAILABLE_RE = /model\s+not\s+found|unknown\s+model|model\s+[^\n]{0,60}does\s+not\s+exist|modelo\s+n[ãa]o\s+encontrado/i;
+const TIMEOUT_ERROR_RE = /excedeu\s+o\s+tempo\s+limite|timed?\s*out|deadline\s+exceeded/i;
+
+function errorText(err) {
+  return `${err?.message ?? ''}\n${err?.stderr ?? ''}`;
+}
+
+export function isFreeLimitError(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.data?.errorName === 'provider.free-limit') return true;
+  return FREE_LIMIT_RE.test(errorText(err));
+}
+
+function formatRetryAfter(ms) {
+  const value = Number(ms);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const totalSeconds = Math.ceil(value / 1000);
+  if (totalSeconds < 60) return `~${totalSeconds} s`;
+  const totalMinutes = Math.ceil(totalSeconds / 60);
+  if (totalMinutes < 60) return `~${totalMinutes} min`;
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  return mins > 0 ? `~${hours} h ${mins} min` : `~${hours} h`;
+}
+
 // Texto amigável para mostrar ao usuário em qualquer falha de geração. Nunca
-// expõe o erro cru (stderr/código do CLI) ao Discord: só o tipo de falha
-// escolhe entre textos fixos (inatividade tem dica própria; o resto é genérico).
+// expõe o erro cru (stderr/código do CLI/tokens) ao Discord: classifica a causa
+// conhecida em mensagens claras e cai no texto genérico para o restante.
 export function formatFriendlyError(err) {
   if (err?.code === 'IDLE_TIMEOUT') return IDLE_ERROR_MESSAGE;
+  if (isFreeLimitError(err)) {
+    const wait = formatRetryAfter(err?.data?.retryAfterMs);
+    return wait
+      ? `⚠️ Esse modelo atingiu o limite de uso do plano gratuito (libera em ${wait}). Escolha outro modelo no \`/model\` ou tente novamente depois.`
+      : FREE_LIMIT_ERROR_MESSAGE;
+  }
+  const text = errorText(err);
+  const status = numericStatus(err?.data?.status) ?? numericStatus(err?.response?.status) ?? numericStatus(err?.code);
+  if (status === 429 || RATE_LIMIT_RE.test(text)) {
+    const wait = formatRetryAfter(err?.data?.retryAfterMs);
+    return wait
+      ? `⚠️ O provedor do modelo atingiu o limite temporário de uso (tente novamente em ${wait}) ou troque de modelo no \`/model\`.`
+      : RATE_LIMIT_ERROR_MESSAGE;
+  }
+  if (status === 401 || status === 403 || AUTH_ERROR_RE.test(text)) return AUTH_ERROR_MESSAGE;
+  if (MODEL_UNAVAILABLE_RE.test(text)) return MODEL_UNAVAILABLE_ERROR_MESSAGE;
+  if (TIMEOUT_ERROR_RE.test(text)) return TIMEOUT_ERROR_MESSAGE;
   return GENERIC_ERROR_MESSAGE;
 }
 
@@ -353,9 +408,10 @@ const numericStatus = (value) => {
 export function isTransientError(err) {
   if (!err || typeof err !== 'object') return false;
   if (err.name === 'AbortError') return false;
-  // Modelo que travou sem atividade não ganha outra chance: repetir seguraria
-  // a fila pelo mesmo tempo de novo (runner.js, idleTimeoutMs).
+  // Modelo que travou sem atividade ou bateu no limite do plano gratuito não
+  // ganha nova tentativa: repetir só seguraria a fila sem chance de sucesso.
   if (err.code === 'IDLE_TIMEOUT') return false;
+  if (isFreeLimitError(err)) return false;
   const codeStatus = numericStatus(err.code);
   if (codeStatus != null && TRANSIENT_HTTP_STATUSES.has(codeStatus)) return true;
   const responseStatus = numericStatus(err.response?.status);

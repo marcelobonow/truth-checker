@@ -145,7 +145,7 @@ if (sub === 'run') {
 
     if (msg.method === 'session/set_config_option') {
       const s = sessions.get(msg.params?.sessionId);
-      if (s && msg.params?.configId === 'reasoning_effort') s.effort = msg.params?.value;
+      if (s && (msg.params?.configId === 'effort' || msg.params?.configId === 'reasoning_effort')) s.effort = msg.params?.value;
       send({ jsonrpc: '2.0', id: msg.id, result: {} });
       return;
     }
@@ -197,7 +197,7 @@ if (sub === 'run') {
             update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc_1', name: 'websearch', status: 'completed' },
           },
         });
-        const reply = `acp-echo[pid=${process.pid}]: ${text.trim()} | model=${s.model ?? 'default'} | mcp=${s.mcpServers?.length ?? 0} | perm=${permDecision}`;
+        const reply = `acp-echo[pid=${process.pid}]: ${text.trim()} | model=${s.model ?? 'default'} | effort=${s.effort ?? 'default'} | mcp=${s.mcpServers?.length ?? 0} | perm=${permDecision}`;
         const mid = Math.floor(reply.length / 2);
         send({
           jsonrpc: '2.0',

@@ -68,8 +68,12 @@ export function buildOpencodeConfig({ mode = 'web', instructionFile = null, mcpU
 export function buildArgs({ mode = 'web', sessionId, forkSession = false, model, effort, imageFile }) {
   if (!['web', 'full', 'vision'].includes(mode)) throw new Error(`modo desconhecido: ${mode}`);
   const args = ['run', '--format', 'json'];
-  if (model) args.push('-m', model);
-  if (effort != null && effort !== '') args.push('--variant', String(effort));
+  if (model) {
+    const modelArg = effort != null && effort !== '' && !String(model).includes('#')
+      ? `${model}#${effort}`
+      : model;
+    args.push('-m', modelArg);
+  }
   if (sessionId && mode !== 'vision') {
     args.push('-s', sessionId);
     if (forkSession) args.push('--fork');
@@ -278,8 +282,30 @@ export function isSessionMissing(err) {
   return RESUME_FAILURE.test(`${err?.stderr ?? ''}\n${err?.message ?? ''}`);
 }
 
-// Parseia a saída de `opencode models` (uma linha `provider/model` por modelo).
-export function parseListedModels(stdout) {
+export function defaultCatalogPath(home = os.homedir(), env = process.env) {
+  const cacheRoot = env.XDG_CACHE_HOME || path.join(home, '.cache');
+  return path.join(cacheRoot, 'opencode', 'models.json');
+}
+
+export function readCatalog(filePath = defaultCatalogPath()) {
+  if (!filePath) return null;
+  try {
+    const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return data && typeof data === 'object' ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractEfforts(meta) {
+  const options = Array.isArray(meta?.reasoning_options) ? meta.reasoning_options : [];
+  const effortOpt = options.find((opt) => opt?.type === 'effort' && Array.isArray(opt.values));
+  return effortOpt ? effortOpt.values.map(String) : [];
+}
+
+// Parseia a saída de `opencode models` (uma linha `provider/model` por modelo)
+// e enriquece com esforços, nomes e preços do catálogo em cache (`models.json`).
+export function parseListedModels(stdout, catalog = null) {
   const ids = [];
   for (const raw of String(stdout ?? '').split(/\r?\n/)) {
     const line = raw.trim();
@@ -291,28 +317,34 @@ export function parseListedModels(stdout) {
     const slash = id.indexOf('/');
     const provider = slash > 0 ? id.slice(0, slash) : null;
     const shortName = slash > 0 ? id.slice(slash + 1) : id;
-    const isFree = /(?::free|-free)$/i.test(id);
+    const meta = provider ? (catalog?.[provider]?.models?.[shortName] ?? null) : null;
+    const cost = meta?.cost;
+    const hasZeroCost = cost && cost.input === 0 && cost.output === 0;
+    const isFree = /(?::free|-free)$/i.test(id) || Boolean(hasZeroCost);
+    const baseLabel = meta?.name || shortName;
+    const label = isFree && !/\[free\]/i.test(baseLabel) ? `${baseLabel} [free]` : baseLabel;
     return {
       id,
-      label: isFree ? `${shortName} [free]` : shortName,
+      label,
       group: provider,
-      efforts: [],
-      inputCost: isFree ? 0 : null,
-      outputCost: isFree ? 0 : null,
-      cacheReadCost: isFree ? 0 : null,
+      efforts: extractEfforts(meta),
+      inputCost: Number.isFinite(cost?.input) ? cost.input : (isFree ? 0 : null),
+      outputCost: Number.isFinite(cost?.output) ? cost.output : (isFree ? 0 : null),
+      cacheReadCost: Number.isFinite(cost?.cache_read) ? cost.cache_read : (isFree ? 0 : null),
     };
   });
 }
 
-export async function listModels({ bin, timeoutMs = 60_000 }, execImpl = execFile) {
+export async function listModels({ bin, timeoutMs = 60_000, catalogPath = defaultCatalogPath() }, execImpl = execFile) {
   const args = ['models'];
   const [file, fileArgs] = /\.m?js$/i.test(bin) ? [process.execPath, [bin, ...args]] : [bin, args];
   const stdout = await new Promise((resolve, reject) => {
     execImpl(file, fileArgs, { timeout: timeoutMs, windowsHide: true, maxBuffer: 10 * 1024 * 1024 }, (err, out) => (err ? reject(err) : resolve(String(out))));
   });
-  const models = parseListedModels(stdout);
+  const catalog = readCatalog(catalogPath);
+  const models = parseListedModels(stdout, catalog);
   if (models.length === 0) throw new Error(`opencode models não retornou modelos: ${stdout.slice(0, 300)}`);
-  return { models, catalogFound: true };
+  return { models, catalogFound: Boolean(catalog) };
 }
 
 // ---- Pool de clientes ACP persistentes ----
@@ -465,8 +497,11 @@ async function runAcpMode({
     entry.sessionModels.set(activeSessionId, model);
   }
   if (effort != null && effort !== '' && entry.sessionEfforts.get(activeSessionId) !== effort) {
-    await client.setConfigOption({ sessionId: activeSessionId, configId: 'reasoning_effort', value: String(effort) }, { timeoutMs: Math.min(timeoutMs, 15_000), signal })
-      .catch(() => null);
+    const optTimeout = { timeoutMs: Math.min(timeoutMs, 15_000), signal };
+    await client.setConfigOption({ sessionId: activeSessionId, configId: 'effort', value: String(effort) }, optTimeout)
+      .catch((err) => (err?.code === -32602
+        ? client.setConfigOption({ sessionId: activeSessionId, configId: 'reasoning_effort', value: String(effort) }, optTimeout).catch(() => null)
+        : null));
     entry.sessionEfforts.set(activeSessionId, effort);
   }
 

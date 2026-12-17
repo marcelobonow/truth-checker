@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import * as oc from '../src/opencode.js';
@@ -33,8 +35,7 @@ test('buildRequest e buildOpencodeConfig montam args, permissões e MCP por modo
     runtime: { mcpUrl: 'http://127.0.0.1:4000/mcp/tok', oldMessageTools: true },
   });
   assert.deepEqual(web.args.slice(0, 3), ['run', '--format', 'json']);
-  assert.equal(flagValue(web.args, '-m'), 'opencode/big-pickle');
-  assert.equal(flagValue(web.args, '--variant'), 'low');
+  assert.equal(flagValue(web.args, '-m'), 'opencode/big-pickle#low');
   assert.equal(flagValue(web.args, '-s'), 'ses_1');
   assert.equal(web.mcpUrl, 'http://127.0.0.1:4000/mcp/tok');
   assert.ok(web.prompt.includes('mcp__discord__history_list'));
@@ -91,19 +92,63 @@ test('describeEvent e partialText funcionam tanto para CLI quanto para ACP', () 
   assert.equal(oc.partialText({ type: 'acp_text', text: 'prévia' }), 'prévia');
 });
 
-test('parseListedModels e listModels identificam modelos free e agrupam por provedor', async () => {
-  const execFake = (file, args, opts, cb) => cb(null, 'opencode/big-pickle\nopencode/minimax-m2.5-free\nopenrouter/qwen/qwen3:free\nanthropic/claude-sonnet-4-5\n');
-  const { models, catalogFound } = await oc.listModels({ bin: 'opencode' }, execFake);
-  assert.equal(catalogFound, true);
-  assert.equal(models.length, 4);
-  const free = models.find((m) => m.id === 'opencode/minimax-m2.5-free');
+test('parseListedModels e listModels identificam modelos free, agrupam por provedor e enriquecem com models.json', async () => {
+  const execFake = (file, args, opts, cb) => cb(null, 'opencode/big-pickle\nopencode/minimax-m2.5-free\nopenrouter/qwen/qwen3:free\nanthropic/claude-sonnet-4-5\nopencode-go/deepseek-v4.1-flash\n');
+
+  // Sem catálogo em cache: ainda identifica free e agrupa por provedor.
+  const withoutCatalog = await oc.listModels({ bin: 'opencode', catalogPath: null }, execFake);
+  assert.equal(withoutCatalog.catalogFound, false);
+  assert.equal(withoutCatalog.models.length, 5);
+  const free = withoutCatalog.models.find((m) => m.id === 'opencode/minimax-m2.5-free');
   assert.equal(free.inputCost, 0);
   assert.equal(free.outputCost, 0);
   assert.equal(free.group, 'opencode');
   assert.match(free.label, /\[free\]/);
-  const paid = models.find((m) => m.id === 'anthropic/claude-sonnet-4-5');
+  const paid = withoutCatalog.models.find((m) => m.id === 'anthropic/claude-sonnet-4-5');
   assert.equal(paid.inputCost, null);
   assert.equal(paid.group, 'anthropic');
+  assert.deepEqual(paid.efforts, []);
+
+  // Com catálogo models.json: preenche esforços, nomes e preços.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-catalog-test-'));
+  const catalogPath = path.join(tmpDir, 'models.json');
+  try {
+    fs.writeFileSync(catalogPath, JSON.stringify({
+      'opencode-go': {
+        models: {
+          'deepseek-v4.1-flash': {
+            name: 'DeepSeek V4.1 Flash',
+            reasoning_options: [{ type: 'effort', values: ['low', 'high', 'max'] }],
+            cost: { input: 0.15, output: 0.6, cache_read: 0.003 },
+          },
+        },
+      },
+      opencode: {
+        models: {
+          'big-pickle': {
+            name: 'Big Pickle',
+            cost: { input: 0, output: 0, cache_read: 0 },
+          },
+        },
+      },
+    }), 'utf8');
+
+    const withCatalog = await oc.listModels({ bin: 'opencode', catalogPath }, execFake);
+    assert.equal(withCatalog.catalogFound, true);
+    const ds = withCatalog.models.find((m) => m.id === 'opencode-go/deepseek-v4.1-flash');
+    assert.equal(ds.label, 'DeepSeek V4.1 Flash');
+    assert.deepEqual(ds.efforts, ['low', 'high', 'max']);
+    assert.equal(ds.inputCost, 0.15);
+    assert.equal(ds.outputCost, 0.6);
+    assert.equal(ds.cacheReadCost, 0.003);
+
+    const bp = withCatalog.models.find((m) => m.id === 'opencode/big-pickle');
+    assert.equal(bp.label, 'Big Pickle [free]');
+    assert.equal(bp.inputCost, 0);
+    assert.deepEqual(bp.efforts, []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('run (CLI): passa prompt por stdin, configura MCP/permissões via OPENCODE_CONFIG_CONTENT e parseia resultado', async () => {
@@ -143,12 +188,13 @@ test('run (ACP): reutiliza o processo persistente (mesmo PID), faz streaming e a
     mode: 'web',
     prompt: 'primeira pergunta __ASK_PERM_WEBFETCH__',
     model: 'opencode/minimax-m2.5-free',
+    effort: 'high',
     runtime: { mcpUrl: 'http://127.0.0.1:4000/mcp/a', oldMessageTools: true },
     transport: 'acp',
   });
   const r1 = await oc.run({ ...req1, cwd: process.cwd(), bin: 'opencode', timeoutMs: 5000, onEvent: (e) => events1.push(e) }, fakeSpawn);
   assert.equal(r1.sessionId, 'ses_acp_1');
-  assert.match(r1.text, /model=opencode\/minimax-m2\.5-free \| mcp=1 \| perm=allow_once/);
+  assert.match(r1.text, /model=opencode\/minimax-m2\.5-free \| effort=high \| mcp=1 \| perm=allow_once/);
   assert.equal(r1.contextTokens, 1200);
   assert.equal(r1.tokenUsage[0].cacheReadInputTokens, 800);
   assert.ok(events1.some((e) => e.type === 'acp_text'));
