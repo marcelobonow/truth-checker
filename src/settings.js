@@ -21,7 +21,7 @@ export const FULL_ACCESS_GUILD_IDS = [
   // '123456789012345678',
 ];
 
-# Modelos por backend: settings.<backend>.js.
+// Modelos por backend: settings.<backend>.js.
 
 // false: só os usuários acima são atendidos (menções de outras pessoas são ignoradas).
 // true: qualquer pessoa que mencionar @bot pode ser atendida em modo web;
