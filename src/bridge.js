@@ -140,6 +140,25 @@ const formatTime = (ts) => {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 };
 
+// Texto do autor fora da citação que só tem marcação (ex.: "@bot" sozinho em
+// reply a uma pergunta). Remove menções reais <@id> e "@Nome" escritos no texto.
+function isMentionOnly(content) {
+  const rest = String(content ?? '')
+    .replace(/<[@#][!&]?\d+>/g, ' ')
+    .replace(/(^|[\s(])@[\p{L}\p{N}_.-]+/gu, '$1 ')
+    .trim();
+  return rest.length === 0;
+}
+
+// Reply que só marca o bot (ou só responde ao bot) e não escreve nada fora da
+// citação: o pedido é a mensagem citada. Cobre reply à própria mensagem
+// (pergunta anterior do autor), à mensagem de outra pessoa ou à do bot.
+export function isQuoteRequest(item) {
+  if (!item?.quoted?.content?.trim()) return false;
+  if (!(item.mentionsBot || item.replyToBot)) return false;
+  return isMentionOnly(item.content);
+}
+
 // `forceReply` pode sobrescrever o padrão de menção/reply; o modo estrito usa
 // esses sinais só como filtro de entrada, sem obrigar uma resposta.
 export function buildUserMessage({ guildName, channelName, authorName, items, context = [], mentions = [], indexed = false, referenceTimestamp = Date.now(), userPrompt, forceReply = items.some((i) => i.replyToBot || i.mentionsBot), ephemeralBlocks = [] }) {
@@ -155,19 +174,25 @@ export function buildUserMessage({ guildName, channelName, authorName, items, co
   // o que é do autor: anexos e descrições das imagens entram antes do texto
   const own = items.map((item) => [...(item.files ?? []).map(formatFile), ...(item.images ?? []).map(formatImage), rewriteLinks(item.content)].filter(Boolean).join(' '));
   // citação: do próprio bot (pode ser antiga ou de outra sessão), do próprio
-  // autor, ou de outra pessoa
+  // autor, ou de outra pessoa. Quando fora da citação só há a marcação, diz
+  // explicitamente que o pedido é a mensagem citada.
   const quoteOf = (item) => {
     if (!item.quoted) return '';
-    if (item.replyToBot) return `(em resposta à sua mensagem: "${rewriteLinks(item.quoted.content)}") `;
-    if (item.quoted.self) return `(em resposta a uma mensagem sua anterior: "${rewriteLinks(item.quoted.content)}") `;
-    return `(em resposta a ${item.quoted.author}: "${rewriteLinks(item.quoted.content)}") `;
+    const quoted = rewriteLinks(item.quoted.content);
+    const request = isQuoteRequest(item);
+    if (item.replyToBot) return `(em resposta à sua mensagem${request ? ', que é o pedido' : ''}: "${quoted}") `;
+    if (item.quoted.self) return `(em resposta a uma mensagem sua anterior${request ? ', que é o pedido' : ''}: "${quoted}") `;
+    const who = request ? `${item.quoted.author}, cuja mensagem é o pedido` : item.quoted.author;
+    return `(em resposta a ${who}: "${quoted}") `;
   };
   const lines = items.map((item, i) => quoteOf(item) + own[i]);
   const body = lines.length === 1 ? lines[0] : lines.map((line, i) => `${i + 1}. ${line}`).join('\n');
   // Lembrete no fim: a sessão é compartilhada e o lote espera alguns segundos,
   // então há mensagens de outras pessoas antes e depois; deixa explícito a
   // quem e a quê responder.
-  const reminder = `>> responda a ${authorName}: só às mensagens novas acima (a última: "${preview(own.at(-1))}"). Mensagens de outras pessoas, no contexto ou em rodadas anteriores, são pano de fundo, não o que você responde.`;
+  const lastItem = items.at(-1);
+  const lastPreview = isQuoteRequest(lastItem) ? rewriteLinks(lastItem.quoted.content) : own.at(-1);
+  const reminder = `>> responda a ${authorName}: só às mensagens novas acima (a última: "${preview(lastPreview)}"). Mensagens de outras pessoas, no contexto ou em rodadas anteriores, são pano de fundo, não o que você responde.`;
   if (context.length === 0) return [header, body, reminder].join('\n');
 
   const contextLines = context.map((m, i) => {

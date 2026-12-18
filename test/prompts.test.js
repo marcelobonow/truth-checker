@@ -35,6 +35,7 @@ test('systemPrompt: explica a citação própria e a exceção da menção ao bo
   const prompt = systemPrompt({ mode: 'web' });
   assert.match(prompt, /em resposta a uma mensagem sua anterior/);
   assert.match(prompt, /marca você \(menção ao bot/);
+  assert.match(prompt, /que é o pedido/);
 });
 
 test('systemPrompt: modos de conversa informam os formatos de documento aceitos', () => {

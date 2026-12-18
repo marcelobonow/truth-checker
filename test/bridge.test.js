@@ -112,8 +112,26 @@ test('buildUserMessage: reply à própria mensagem não é apresentado como conv
     guildName: 'S', channelName: 'c', authorName: 'Marcus',
     items: [{ content: '@bot', replyToBot: false, mentionsBot: true, quoted: { author: 'Marcus', self: true, content: 'gasta token de cached read' } }],
   });
-  assert.match(text, /^\(em resposta a uma mensagem sua anterior: "gasta token de cached read"\) @bot$/m);
+  assert.match(text, /^\(em resposta a uma mensagem sua anterior, que é o pedido: "gasta token de cached read"\) @bot$/m);
   assert.doesNotMatch(text, /em resposta a Marcus/);
+  assert.match(text, /a última: "gasta token de cached read"/);
+});
+
+test('buildUserMessage: reply só com menção ao bot marca a mensagem citada como o pedido', () => {
+  const text = buildUserMessage({
+    guildName: 'S', channelName: 'c', authorName: 'Tuctuc',
+    items: [{ content: '@bot', replyToBot: false, mentionsBot: true, quoted: { author: 'Tuctuc', self: true, content: 'q q é panzoid?' } }],
+  });
+  assert.match(text, /^\(em resposta a uma mensagem sua anterior, que é o pedido: "q q é panzoid\?"\) @bot$/m);
+  assert.match(text, /a última: "q q é panzoid\?"/);
+});
+
+test('buildUserMessage: reply com menção só ao bot a mensagem de outra pessoa marca a citação como pedido', () => {
+  const text = buildUserMessage({
+    guildName: 'S', channelName: 'c', authorName: 'a',
+    items: [{ content: '@bot', replyToBot: false, mentionsBot: true, quoted: { author: 'Marcus', content: 'tu é o hyper?' } }],
+  });
+  assert.match(text, /^\(em resposta a Marcus, cuja mensagem é o pedido: "tu é o hyper\?"\) @bot$/m);
 });
 
 test('buildUserMessage: reply ao bot traz a mensagem dele citada como "sua mensagem"', () => {
