@@ -283,9 +283,20 @@ const inflight = createInflight();
 const cancelledKeys = new Set();
 // "digitando" desde a chegada (janela do lote), por chave canal:autor.
 const batchTyping = new Map();
+// Teto do "digitando" da espera do lote: o lote fecha bem antes disso; se
+// passar, algo não chamou stopBatchTyping e o indicador ficaria eterno.
+const BATCH_TYPING_MAX_MS = 5 * 60_000;
 function startBatchTyping(key, channel) {
   if (batchTyping.has(key) || !channel) return;
-  const tick = () => channel.sendTyping().catch(() => {});
+  const startedAt = Date.now();
+  const tick = () => {
+    if (Date.now() - startedAt > BATCH_TYPING_MAX_MS) {
+      logger.warn({ chave: key }, 'digitando do lote passou do teto sem o lote fechar: parando');
+      stopBatchTyping(key);
+      return;
+    }
+    channel.sendTyping().catch(() => {});
+  };
   tick();
   const timer = setInterval(tick, 8_000);
   batchTyping.set(key, timer);
@@ -1985,11 +1996,26 @@ function latestMarker(messages) {
 
 // Indicador "digitando" dura ~10 s por envio: renova a cada 8 s enquanto o
 // lote roda, e na hora (poke) a cada atividade do Claude.
+// Teto: duas tentativas no tempo limite do backend mais folga para imagens e
+// envio. Passou disso sem stop(), algo vazou: para e avisa no log.
 function startTyping(channel) {
-  const tick = () => channel.sendTyping().catch((err) => logger.warn(`digitando falhou: ${err.message}`));
+  const startedAt = Date.now();
+  const maxMs = config.timeoutMs * 2 + 3 * 60_000;
+  let stopped = false;
+  let timer = null;
+  const stop = () => { stopped = true; clearInterval(timer); };
+  const tick = () => {
+    if (stopped) return;
+    if (Date.now() - startedAt > maxMs) {
+      logger.warn({ canal: channel.name ? `#${channel.name}` : 'DM', minutos: Math.round(maxMs / 60_000) }, 'digitando da geração passou do teto sem terminar: parando');
+      stop();
+      return;
+    }
+    channel.sendTyping().catch((err) => logger.warn(`digitando falhou: ${err.message}`));
+  };
   tick();
-  const timer = setInterval(tick, 8_000);
-  return { stop: () => clearInterval(timer), poke: tick };
+  timer = setInterval(tick, 8_000);
+  return { stop, poke: tick };
 }
 
 async function send(message, text, { mentions = [], components, embeds, placeholder } = {}) {
