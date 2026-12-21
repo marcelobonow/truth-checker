@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // Fake OpenCode para testes (suporta `acp`, `run --format json` e `models`).
+import fs from 'node:fs';
 import readline from 'node:readline';
+
+let hungInit = false;
 
 const args = process.argv.slice(2);
 const sub = args[0];
@@ -79,12 +82,22 @@ if (sub === 'run') {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   const send = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
   const sessions = new Map();
+  if (process.env.FAKE_OPENCODE_INIT_HANG_ONCE && !fs.existsSync(process.env.FAKE_OPENCODE_INIT_HANG_ONCE)) {
+    fs.writeFileSync(process.env.FAKE_OPENCODE_INIT_HANG_ONCE, '');
+    hungInit = true;
+  }
+  const activePrompts = new Set();
+  const configOptions = (s) => [
+    { id: 'model', category: 'model', currentValue: s.model ?? 'opencode/padrao', options: [] },
+    ...(s.model === 'opencode/sem-esforco' ? [] : [{ id: 'effort', category: 'thought_level', currentValue: s.effort ?? 'default', options: ['low', 'high', 'default'].map((value) => ({ value })) }]),
+  ];
   let seq = 1;
   let permId = 1000;
   const pendingPerms = new Map();
   const activeTimers = new Map();
 
   rl.on('line', (line) => {
+    if (hungInit) return;
     const trimmed = line.trim();
     if (!trimmed) return;
     let msg;
@@ -119,7 +132,7 @@ if (sub === 'run') {
         model: null,
         effort: null,
       });
-      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId } });
+      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId, configOptions: configOptions(sessions.get(sessionId)) } });
       return;
     }
 
@@ -132,7 +145,7 @@ if (sub === 'run') {
       const existing = sessions.get(sid) ?? { cwd: msg.params?.cwd, model: null, effort: null };
       existing.mcpServers = msg.params?.mcpServers ?? existing.mcpServers ?? [];
       sessions.set(sid, existing);
-      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid } });
+      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid, configOptions: configOptions(existing) } });
       return;
     }
 
@@ -145,8 +158,17 @@ if (sub === 'run') {
 
     if (msg.method === 'session/set_config_option') {
       const s = sessions.get(msg.params?.sessionId);
-      if (s && (msg.params?.configId === 'effort' || msg.params?.configId === 'reasoning_effort')) s.effort = msg.params?.value;
-      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+      const { configId, value } = msg.params ?? {};
+      if (configId === 'model') {
+        if (String(value).includes('naoexiste')) {
+          send({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: `Invalid params: model not found: ${value}` } });
+          return;
+        }
+        // Trocar o modelo volta o esforço para o padrão, como no OpenCode.
+        if (s) { s.model = value; s.effort = null; }
+      }
+      if (s && (configId === 'effort' || configId === 'reasoning_effort')) s.effort = value === 'default' ? null : value;
+      send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: configOptions(s ?? {}) } });
       return;
     }
 
@@ -156,6 +178,7 @@ if (sub === 'run') {
       if (entry) {
         clearTimeout(entry.timer);
         activeTimers.delete(sid);
+        activePrompts.delete(sid);
         send({ jsonrpc: '2.0', id: entry.reqId, result: { stopReason: 'cancelled' } });
       }
       return;
@@ -165,8 +188,32 @@ if (sub === 'run') {
       const sid = msg.params?.sessionId;
       const text = (msg.params?.prompt ?? []).map((b) => b.text ?? '').join('');
       const s = sessions.get(sid) ?? {};
+      if (activePrompts.has(sid)) {
+        send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: `Internal error: Session already has an active ACP prompt: ${sid}` } });
+        return;
+      }
+
+      // Ignora até o session/cancel.
+      if (text.includes('__STUCK__')) {
+        activePrompts.add(sid);
+        return;
+      }
+      if (text.includes('__RETRY__')) {
+        let attempt = 2;
+        const timer = setInterval(() => {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'session_info_update', _meta: { 'opencode/retry': { attempt: attempt++, nextRetryAt: new Date(Date.now() + 20).toISOString(), error: { type: 'provider.internal', message: 'boom', status: 500 } } } } },
+          });
+        }, 20);
+        activePrompts.add(sid);
+        activeTimers.set(sid, { timer, reqId: msg.id });
+        return;
+      }
 
       if (text.includes('__HANG__')) {
+        activePrompts.add(sid);
         const timer = setTimeout(() => {
           activeTimers.delete(sid);
           send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
@@ -197,7 +244,7 @@ if (sub === 'run') {
             update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc_1', name: 'websearch', status: 'completed' },
           },
         });
-        const reply = `acp-echo[pid=${process.pid}]: ${text.trim()} | model=${s.model ?? 'default'} | effort=${s.effort ?? 'default'} | mcp=${s.mcpServers?.length ?? 0} | perm=${permDecision}`;
+        const reply = `acp-echo[pid=${process.pid}]: ${text.trim()} | model=${s.model ?? 'default'} | effort=${s.effort ?? 'default'} | mcp=${s.mcpServers?.length ?? 0} | url=${s.mcpServers?.[0]?.url ?? ''} | perm=${permDecision}`;
         const mid = Math.floor(reply.length / 2);
         send({
           jsonrpc: '2.0',
@@ -208,6 +255,11 @@ if (sub === 'run') {
           jsonrpc: '2.0',
           method: 'session/update',
           params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply.slice(mid) } } },
+        });
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { sessionId: sid, update: { sessionUpdate: 'usage_update', used: 1100, size: 100_000, cost: { amount: 0.5, currency: 'USD' } } },
         });
         send({
           jsonrpc: '2.0',

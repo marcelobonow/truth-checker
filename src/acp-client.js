@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 
 const PROTOCOL_VERSION = 1;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
+const DEFAULT_CANCEL_GRACE_MS = 5_000;
 
 function abortError() {
   const err = new Error('geração cancelada');
@@ -22,6 +23,15 @@ function killTree(child) {
   } else {
     try { child.kill('SIGKILL'); } catch { /* processo já encerrado */ }
   }
+}
+
+// true se a promise terminar (com sucesso ou erro) dentro de `ms`.
+function settlesWithin(promise, ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    const done = () => { clearTimeout(timer); resolve(true); };
+    promise.then(done, done);
+  });
 }
 
 // Decide a resposta padrão para `session/request_permission` quando o chamador
@@ -47,6 +57,12 @@ export function createAcpClient({
   allowPermissions = false,
   clientInfo = { name: 'discord-claude-bridge', version: '0.1.0' },
   initTimeoutMs = DEFAULT_INIT_TIMEOUT_MS,
+  // true: prompt interrompido (timeout, inatividade, cancelamento) espera o
+  // agente confirmar o session/cancel; sem confirmação em `cancelGraceMs`, o
+  // processo é encerrado e o próximo uso abre outro. Só para quem roda uma
+  // geração por processo: encerrar derruba tudo o que estiver nele.
+  recycleOnStuckCancel = false,
+  cancelGraceMs = DEFAULT_CANCEL_GRACE_MS,
   spawnImpl = spawn,
 }) {
   let child = null;
@@ -172,7 +188,9 @@ export function createAcpClient({
         if (!pending.has(id)) return;
         pending.delete(id);
         signal?.removeEventListener?.('abort', onAbort);
-        reject(new Error(`${label} ACP excedeu o tempo limite de ${timeoutMs} ms em ${method}`));
+        const err = new Error(`${label} ACP excedeu o tempo limite de ${timeoutMs} ms em ${method}`);
+        err.unresponsive = true; // o agente nem respondeu a requisição
+        reject(err);
       }, timeoutMs);
     }
     signal?.addEventListener?.('abort', onAbort, { once: true });
@@ -204,6 +222,7 @@ export function createAcpClient({
 
     proc.stdout.setEncoding('utf8');
     proc.stdout.on('data', (chunk) => {
+      if (child !== proc) return; // processo já descartado por close()
       stdoutPending += chunk;
       const lines = stdoutPending.split('\n');
       stdoutPending = lines.pop();
@@ -218,18 +237,22 @@ export function createAcpClient({
     proc.stdin.on('error', () => {});
 
     proc.on('error', (err) => {
-      if (child === proc) child = null;
+      if (child !== proc) return;
+      child = null;
       err.stderr = stderrTail;
       failAll(err);
     });
 
     proc.on('close', (code) => {
+      // Encerrado por close(): as pendências já falharam lá, e as atuais podem
+      // ser de um processo novo.
+      if (child !== proc) return;
       if (stdoutPending) {
         const rest = stdoutPending;
         stdoutPending = '';
         handleLine(rest);
       }
-      if (child === proc) child = null;
+      child = null;
       const err = new Error(`${label} ACP encerrou com código ${code}${stderrTail ? `: ${stderrTail.trim().slice(0, 500)}` : ''}`);
       err.code = code;
       err.stderr = stderrTail;
@@ -237,29 +260,52 @@ export function createAcpClient({
     });
   };
 
+  const initialize = async () => {
+    if (!child || child.killed) spawnProcess();
+    const proc = child;
+    try {
+      const res = await sendRequest('initialize', {
+        protocolVersion: PROTOCOL_VERSION,
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+        },
+        clientInfo,
+      }, { timeoutMs: initTimeoutMs });
+      agentCapabilities = res.agentCapabilities ?? res.capabilities ?? {};
+      agentInfo = res.agentInfo ?? null;
+      initialized = true;
+      return { agentCapabilities, agentInfo };
+    } catch (err) {
+      // Processo que não inicializou não é reaproveitado: a próxima chamada
+      // abre outro.
+      if (child === proc) close();
+      throw err;
+    }
+  };
+
+  // A inicialização é compartilhada por todos que esperam: cancelar um deles
+  // só interrompe a espera dele.
   const ensureReady = async (signal) => {
+    if (signal?.aborted) throw abortError();
     if (initialized && child && !child.killed) return { agentCapabilities, agentInfo };
     if (!initPromise) {
-      initPromise = (async () => {
-        if (!child || child.killed) spawnProcess();
-        const res = await sendRequest('initialize', {
-          protocolVersion: PROTOCOL_VERSION,
-          clientCapabilities: {
-            fs: { readTextFile: false, writeTextFile: false },
-            terminal: false,
-          },
-          clientInfo,
-        }, { timeoutMs: initTimeoutMs, signal });
-        agentCapabilities = res.agentCapabilities ?? res.capabilities ?? {};
-        agentInfo = res.agentInfo ?? null;
-        initialized = true;
-        return { agentCapabilities, agentInfo };
-      })().catch((err) => {
-        initPromise = null;
-        throw err;
+      const current = initialize().finally(() => {
+        if (initPromise === current) initPromise = null;
       });
+      initPromise = current;
     }
-    return initPromise;
+    if (!signal) return initPromise;
+    let onAbort;
+    const aborted = new Promise((_, reject) => {
+      onAbort = () => reject(abortError());
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([initPromise, aborted]);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
   };
 
   const newSession = async ({ cwd: sessionCwd = cwd, mcpServers = [], ...extra } = {}, opts = {}) => {
@@ -311,39 +357,47 @@ export function createAcpClient({
 
     const blocks = Array.isArray(content) ? content : [{ type: 'text', text: String(content ?? '') }];
     let idleTimer = null;
-    let idleReject = null;
     let settled = false;
+    // Interrupção pelo nosso lado (timeout, inatividade, cancelamento ou
+    // decisão do chamador via onUpdate).
+    let interruption = null;
+    let rejectInterrupted;
+    const interrupted = new Promise((_, reject) => { rejectInterrupted = reject; });
+    interrupted.catch(() => {});
+    const interrupt = (err) => {
+      if (settled || interruption) return;
+      interruption = err;
+      clearTimeout(idleTimer);
+      rejectInterrupted(err);
+    };
+
+    const armIdle = () => {
+      if (!(idleTimeoutMs > 0) || settled || interruption) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        // Sem "timeout"/"tempo limite" no texto: evita retry em isTransientError (bridge.js).
+        const err = new Error(`${label} ficou ${Math.round(idleTimeoutMs / 1000)} s sem nenhuma atividade e foi interrompido`);
+        err.code = 'IDLE_TIMEOUT';
+        interrupt(err);
+      }, idleTimeoutMs);
+    };
+    const timeoutTimer = timeoutMs > 0
+      ? setTimeout(() => interrupt(new Error(`${label} ACP excedeu o tempo limite de ${timeoutMs} ms em session/prompt`)), timeoutMs)
+      : null;
+    const onAbort = () => interrupt(abortError());
+    signal?.addEventListener?.('abort', onAbort, { once: true });
 
     const cleanup = () => {
       settled = true;
       clearTimeout(idleTimer);
-      if (listeners && listener) {
-        listeners.delete(listener);
-        if (listeners.size === 0) updateListeners.delete(sessionId);
-      }
+      clearTimeout(timeoutTimer);
+      listeners.delete(listener);
+      if (listeners.size === 0 && updateListeners.get(sessionId) === listeners) updateListeners.delete(sessionId);
       if (onPermission && permissionHandlers.get(sessionId) === onPermission) {
         permissionHandlers.delete(sessionId);
       }
       signal?.removeEventListener?.('abort', onAbort);
     };
-
-    const armIdle = () => {
-      if (!(idleTimeoutMs > 0) || settled) return;
-      clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
-        if (settled) return;
-        cancelSession(sessionId);
-        // Sem "timeout"/"tempo limite" no texto: evita retry em isTransientError (bridge.js).
-        const err = new Error(`${label} ficou ${Math.round(idleTimeoutMs / 1000)} s sem nenhuma atividade e foi interrompido`);
-        err.code = 'IDLE_TIMEOUT';
-        idleReject?.(err);
-      }, idleTimeoutMs);
-    };
-
-    const onAbort = () => {
-      cancelSession(sessionId);
-    };
-    signal?.addEventListener?.('abort', onAbort, { once: true });
 
     let listeners = updateListeners.get(sessionId);
     if (!listeners) {
@@ -351,18 +405,29 @@ export function createAcpClient({
       updateListeners.set(sessionId, listeners);
     }
     const listener = (params) => {
+      if (interruption) return;
       armIdle();
-      onUpdate?.(params);
+      onUpdate?.(params, { interrupt });
     };
     listeners.add(listener);
     if (onPermission) permissionHandlers.set(sessionId, onPermission);
 
     armIdle();
 
-    const idlePromise = new Promise((_, reject) => { idleReject = reject; });
     try {
-      const requestPromise = sendRequest('session/prompt', { sessionId, prompt: blocks }, { timeoutMs, signal });
-      return await Promise.race([requestPromise, idlePromise]);
+      const request = sendRequest('session/prompt', { sessionId, prompt: blocks }, { timeoutMs: 0 });
+      request.catch(() => {}); // interrompido: ninguém mais espera por ela
+      try {
+        return await Promise.race([request, interrupted]);
+      } catch (err) {
+        // Sem o cancel, o agente segue gerando e recusa o próximo prompt da
+        // sessão ("already has an active ACP prompt").
+        if (interruption) {
+          cancelSession(sessionId);
+          if (recycleOnStuckCancel && !(await settlesWithin(request, cancelGraceMs))) close();
+        }
+        throw err;
+      }
     } finally {
       cleanup();
     }
@@ -371,8 +436,7 @@ export function createAcpClient({
   const close = () => {
     const proc = child;
     child = null;
-    initialized = false;
-    initPromise = null;
+    failAll(new Error(`${label} ACP foi encerrado`));
     if (!proc) return;
     try { proc.stdin?.end(); } catch { /* ignore */ }
     killTree(proc);

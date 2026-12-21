@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import * as oc from '../src/opencode.js';
+import { createAcpClient } from '../src/acp-client.js';
+import { formatFriendlyError, isTransientError, MODEL_UNAVAILABLE_ERROR_MESSAGE, PROVIDER_ERROR_MESSAGE } from '../src/bridge.js';
 
 const FAKE = path.resolve('test/fake-opencode.js');
 const fakeSpawn = (bin, args, opts) => spawn(process.execPath, [FAKE, ...args], opts);
@@ -218,8 +220,10 @@ test('run (ACP): reutiliza o processo persistente (mesmo PID), faz streaming e a
   });
   const r1 = await oc.run({ ...req1, cwd: process.cwd(), bin: 'opencode', timeoutMs: 5000, onEvent: (e) => events1.push(e) }, fakeSpawn);
   assert.equal(r1.sessionId, 'ses_acp_1');
-  assert.match(r1.text, /model=opencode\/minimax-m2\.5-free \| effort=high \| mcp=1 \| perm=allow_once/);
-  assert.equal(r1.contextTokens, 1200);
+  assert.match(r1.text, /model=opencode\/minimax-m2\.5-free \| effort=high \| mcp=1 \| url=\S+ \| perm=allow_once/);
+  assert.equal(r1.contextTokens, 1100, 'contexto vem de usage_update.used');
+  assert.equal(r1.tokenUsage[0].inputTokens, 2000, 'entrada inclui o cache');
+  assert.equal(r1.costUsd, undefined, 'custo acumulado da sessão não vira custo da geração');
   assert.equal(r1.tokenUsage[0].cacheReadInputTokens, 800);
   assert.ok(events1.some((e) => e.type === 'acp_text'));
   const pid1 = /pid=(\d+)/.exec(r1.text)?.[1];
@@ -273,4 +277,117 @@ test('run (ACP): idleTimeoutMs interrompe com IDLE_TIMEOUT e abort rejeita com A
     oc.run({ ...reqAbort, cwd: process.cwd(), bin: 'opencode', timeoutMs: 5000, signal: ac.signal }, fakeSpawn),
     (err) => err.name === 'AbortError',
   );
+});
+
+const acpRun = (extra, spawnImpl = fakeSpawn) => {
+  const { timeoutMs = 5000, idleTimeoutMs, onEvent, signal, ...req } = extra;
+  return oc.run({
+    ...oc.buildRequest({ mode: 'web', prompt: 'oi', effort: null, transport: 'acp', ...req }),
+    cwd: process.cwd(), bin: 'opencode', timeoutMs, idleTimeoutMs, onEvent, signal,
+  }, spawnImpl);
+};
+const pidOf = (res) => /pid=(\d+)/.exec(res.text)?.[1];
+
+test('run (ACP): reaplica o esforço ao trocar de modelo e volta ao padrão quando não há esforço', async (t) => {
+  t.after(() => oc.close());
+  const a = await acpRun({ model: 'opencode/m1', effort: 'low' });
+  assert.match(a.text, /model=opencode\/m1 \| effort=low/);
+  const b = await acpRun({ sessionId: a.sessionId, model: 'opencode/m2', effort: 'low' });
+  assert.match(b.text, /model=opencode\/m2 \| effort=low/);
+  const c = await acpRun({ sessionId: a.sessionId, model: 'opencode/m2', effort: null });
+  assert.match(c.text, /model=opencode\/m2 \| effort=default/);
+});
+
+test('run (ACP): esforço que o modelo não tem gera aviso e usa o padrão', async (t) => {
+  t.after(() => oc.close());
+  const events = [];
+  const res = await acpRun({ model: 'opencode/sem-esforco', effort: 'low', onEvent: (e) => events.push(e) });
+  assert.match(res.text, /effort=default/);
+  assert.match(oc.describeEvent(events.find((e) => e.type === 'acp_warning')), /esforço "low" não existe/);
+});
+
+test('run (ACP): modelo recusado falha com mensagem própria em vez de responder com o anterior', async (t) => {
+  t.after(() => oc.close());
+  const a = await acpRun({ model: 'opencode/m1' });
+  await assert.rejects(acpRun({ sessionId: a.sessionId, model: 'opencode/naoexiste' }), (err) => {
+    assert.equal(formatFriendlyError(err), MODEL_UNAVAILABLE_ERROR_MESSAGE);
+    assert.equal(oc.isSessionMissing(err), false);
+    assert.equal(isTransientError(err), false);
+    return true;
+  });
+});
+
+test('run (ACP): gerações simultâneas usam processos diferentes, cada uma com seu MCP', async (t) => {
+  t.after(() => oc.close());
+  const [a, b] = await Promise.all(['a', 'b'].map((id) => acpRun({ runtime: { mcpUrl: `http://127.0.0.1:4000/mcp/${id}` } })));
+  assert.notEqual(pidOf(a), pidOf(b));
+  assert.match(a.text, /url=\S+\/mcp\/a /);
+  assert.match(b.text, /url=\S+\/mcp\/b /);
+});
+
+test('run (ACP): timeout cancela o prompt e a sessão aceita o próximo', async (t) => {
+  t.after(() => oc.close());
+  const a = await acpRun({});
+  await assert.rejects(acpRun({ sessionId: a.sessionId, prompt: '__HANG__', timeoutMs: 100 }), /tempo limite/);
+  const b = await acpRun({ sessionId: a.sessionId });
+  assert.equal(pidOf(b), pidOf(a), 'cancelamento confirmado mantém o processo');
+});
+
+test('run (ACP): processo que morre é reaberto e a sessão recarregada, também no modo full', async (t) => {
+  t.after(() => oc.close());
+  const children = [];
+  const spy = (...args) => { const child = fakeSpawn(...args); children.push(child); return child; };
+  const a = await acpRun({ mode: 'full', model: 'opencode/m1', effort: 'low' }, spy);
+  const closed = new Promise((resolve) => children[0].once('close', resolve));
+  children[0].kill('SIGKILL');
+  await closed;
+  const b = await acpRun({ mode: 'full', sessionId: a.sessionId, model: 'opencode/m1', effort: 'low' }, spy);
+  assert.equal(b.sessionId, a.sessionId);
+  assert.notEqual(pidOf(b), pidOf(a));
+  assert.match(b.text, /model=opencode\/m1 \| effort=low/);
+});
+
+test('run (ACP): falha repetida do provedor avisa e desiste, sem nova tentativa do bot', async (t) => {
+  t.after(() => oc.close());
+  const activities = [];
+  await assert.rejects(acpRun({ prompt: '__RETRY__', onEvent: (e) => activities.push(oc.describeEvent(e)) }), (err) => {
+    assert.equal(err.code, 'PROVIDER_RETRY');
+    assert.equal(err.data.status, 500);
+    assert.equal(formatFriendlyError(err), PROVIDER_ERROR_MESSAGE);
+    assert.equal(isTransientError(err), false);
+    return true;
+  });
+  assert.ok(activities.includes('provedor do modelo falhou (HTTP 500); aguardando a tentativa 2'));
+});
+
+test('providerRetryError: tolera as primeiras falhas e desiste na hora se a espera for longa', () => {
+  const now = Date.parse('2026-01-01T00:00:00Z');
+  const retry = (attempt, seconds) => ({ attempt, nextRetryAt: new Date(now + seconds * 1000).toISOString(), error: { status: 429, message: 'x' } });
+  assert.equal(oc.providerRetryError(null, now), null);
+  assert.equal(oc.providerRetryError(retry(2, 5), now), null);
+  assert.equal(oc.providerRetryError(retry(5, 5), now).code, 'PROVIDER_RETRY');
+  const long = oc.providerRetryError(retry(2, 120), now);
+  assert.equal(long.data.retryAfterMs, 120_000);
+  assert.match(formatFriendlyError(long), /~2 min/);
+});
+
+test('cliente ACP: cancelamento sem confirmação e inicialização travada descartam o processo', async (t) => {
+  const pids = [];
+  const spy = (...args) => { const child = fakeSpawn(...args); pids.push(child.pid); return child; };
+  const stuck = createAcpClient({ bin: 'opencode', cwd: process.cwd(), spawnImpl: spy, recycleOnStuckCancel: true, cancelGraceMs: 50 });
+  t.after(() => stuck.close());
+  const { sessionId } = await stuck.newSession({});
+  await assert.rejects(stuck.prompt({ sessionId, prompt: '__STUCK__', timeoutMs: 50 }), /tempo limite/);
+  assert.equal(stuck.isAlive(), false);
+  await stuck.newSession({});
+  assert.equal(new Set(pids).size, 2);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-oc-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { ...process.env, FAKE_OPENCODE_INIT_HANG_ONCE: path.join(dir, 'travou') };
+  const hung = createAcpClient({ bin: 'opencode', cwd: process.cwd(), env, spawnImpl: spy, initTimeoutMs: 1500 });
+  t.after(() => hung.close());
+  await assert.rejects(hung.ensureReady(), /tempo limite/);
+  await hung.ensureReady();
+  assert.equal(new Set(pids).size, 4);
 });

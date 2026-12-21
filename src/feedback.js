@@ -195,6 +195,7 @@ export function activityStatus(activity) {
   if (text === 'gerando resposta') return 'Estou escrevendo a resposta';
   if (text === 'pensando') return 'Estou pensando';
   if (text.startsWith('limite de uso')) return 'Encontrei um limite de uso; estou aguardando um pouco';
+  if (text.startsWith('provedor do modelo falhou')) return 'O provedor do modelo falhou; estou tentando de novo';
   if (text.startsWith('ferramenta negada')) return 'Uma ferramenta foi negada; estou seguindo sem ela';
   if ((m = text.match(/^procurando na web:\s*"(.*)"$/)) || (m = text.match(/^pesquisando na web:\s*"(.*)"$/))) {
     const query = shortDetail(m[1]);

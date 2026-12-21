@@ -11,7 +11,8 @@ import { runCli } from './runner.js';
 // Backend OpenCode (`opencode acp` no modo ACP persistente, ou `opencode run --format json`
 // no modo CLI). O transporte é escolhido por OPENCODE_TRANSPORT ('acp' | 'cli', padrão 'acp').
 //
-// - ACP: mantém um processo `opencode acp` aquecido por (bin, modo, cwd, instruções),
+// - ACP: mantém processos `opencode acp` aquecidos por (bin, modo, cwd, instruções),
+//   um por geração simultânea,
 //   eliminando o cold start por mensagem, com streaming de texto/raciocínio/ferramentas
 //   via `session/update` e cancelamento via `session/cancel`.
 // - CLI: executa `opencode run --format json` sob demanda, passando a configuração
@@ -236,9 +237,17 @@ function describeTool(toolName, input = {}) {
 export function describeEvent(event) {
   if (!event || typeof event !== 'object') return null;
 
+  if (event.type === 'acp_warning') return event.message ?? null;
+
   // Eventos ACP (`session/update` normalizado pelo runner ACP)
   if (event.type === 'acp_update' && event.update) {
     const u = event.update;
+    const retry = providerRetry(u);
+    if (retry) {
+      const status = retry.error?.status;
+      const reason = status === 429 ? 'limite de uso do provedor' : `provedor do modelo falhou${status ? ` (HTTP ${status})` : ''}`;
+      return `${reason}; aguardando a tentativa ${retry.attempt}`;
+    }
     if (u.sessionUpdate === 'agent_thought_chunk') return 'pensando';
     if (u.sessionUpdate === 'agent_message_chunk') return 'gerando resposta';
     if (u.sessionUpdate === 'tool_call') {
@@ -262,6 +271,30 @@ export function describeEvent(event) {
     return typeof text === 'string' && text.trim() ? 'gerando resposta' : null;
   }
   return null;
+}
+
+// O OpenCode repete sozinho as falhas do provedor (429/5xx) e avisa cada espera
+// em `session_info_update`: { attempt (a próxima), nextRetryAt, error }. null
+// quando o update não é isso ou quando a espera acabou.
+function providerRetry(update) {
+  return update?.sessionUpdate === 'session_info_update' ? (update._meta?.['opencode/retry'] ?? null) : null;
+}
+
+// Teto das repetições do OpenCode, que sozinho insiste sem limite prático:
+// desiste ao agendar a tentativa seguinte a esta ou uma espera longa demais.
+const PROVIDER_MAX_ATTEMPTS = 4;
+const PROVIDER_MAX_WAIT_MS = 30_000;
+
+export function providerRetryError(retry, now = Date.now()) {
+  if (!retry) return null;
+  const parsed = Date.parse(retry.nextRetryAt ?? '');
+  const waitMs = Number.isFinite(parsed) ? Math.max(0, parsed - now) : 0;
+  if (!(retry.attempt > PROVIDER_MAX_ATTEMPTS) && waitMs <= PROVIDER_MAX_WAIT_MS) return null;
+  const { status, type, message } = retry.error ?? {};
+  const err = new Error(`provedor do modelo falhou ${Math.max(1, Number(retry.attempt) - 1 || 1)}x${status ? ` (HTTP ${status})` : ''}: ${message ?? type ?? 'erro desconhecido'}`);
+  err.code = 'PROVIDER_RETRY';
+  err.data = { status, errorName: type, retryAfterMs: waitMs };
+  return err;
 }
 
 // Prévia de texto acumulado para streaming no Discord (ACP e CLI).
@@ -344,6 +377,60 @@ export function effortsFromConfigOptions(configOptions) {
   return opt.options.map((o) => String(o?.value ?? '')).filter((v) => v && v !== 'default');
 }
 
+const currentOption = (configOptions, match) => (Array.isArray(configOptions) ? configOptions : []).find(match)?.currentValue;
+const currentModel = (configOptions) => currentOption(configOptions, (o) => o?.id === 'model');
+const currentEffort = (configOptions) => currentOption(configOptions, (o) => o?.id === 'effort' || o?.category === 'thought_level');
+
+function modelUnavailableError(model, cause) {
+  // Texto reconhecido por formatFriendlyError (bridge.js) e sem "session".
+  const err = new Error(`modelo não encontrado no OpenCode: ${model}`, { cause });
+  err.code = 'MODEL_UNAVAILABLE';
+  return err;
+}
+
+// Deixa a sessão no modelo pedido e devolve o `configOptions` resultante. Se o
+// OpenCode recusar, lança: responder com o modelo anterior esconderia a falha.
+async function applyModel(client, { sessionId, model, configOptions }, opts) {
+  if (!model || currentModel(configOptions) === model) return configOptions;
+  let res;
+  try {
+    res = await client.setConfigOption({ sessionId, configId: 'model', value: model }, opts);
+  } catch (err) {
+    if (err?.code === -32602) throw modelUnavailableError(model, err);
+    if (err?.code !== -32601) throw err;
+    // Versão sem set_config_option: usa session/set_model.
+    res = await client.setModel({ sessionId, modelId: model }, opts);
+    if (res === null) throw modelUnavailableError(model, err);
+  }
+  const applied = currentModel(res?.configOptions);
+  if (applied !== undefined && applied !== model) throw modelUnavailableError(model);
+  return res?.configOptions ?? configOptions;
+}
+
+// Deixa a sessão no esforço pedido (vazio = padrão do modelo). Roda depois do
+// modelo, porque trocar de modelo volta o esforço para "default". Devolve um
+// aviso quando não deu para aplicar, ou null.
+async function applyEffort(client, { sessionId, model, effort, configOptions }, opts) {
+  const wanted = effort == null || effort === '' ? 'default' : String(effort);
+  const available = effortsFromConfigOptions(configOptions);
+  // Sem configOptions (versão antiga) não dá para saber: tenta aplicar.
+  const supported = wanted === 'default' || !Array.isArray(configOptions) || Boolean(available?.includes(wanted));
+  const target = supported ? wanted : 'default';
+  const current = currentEffort(configOptions) ?? 'default';
+  const unsupported = supported ? null : `esforço "${wanted}" não existe em ${model ?? 'modelo padrão'}; usando o padrão do modelo`;
+  if (current === target) return unsupported;
+  let res;
+  try {
+    res = await client.setConfigOption({ sessionId, configId: 'effort', value: target }, opts);
+  } catch (err) {
+    if (typeof err?.code !== 'number') throw err; // cancelado, travado ou processo encerrado
+    return `esforço "${target}" recusado pelo OpenCode (${err.message})`;
+  }
+  const applied = currentEffort(res?.configOptions);
+  if (applied !== undefined && applied !== target) return `esforço "${target}" não foi aplicado; o OpenCode manteve "${applied}"`;
+  return unsupported;
+}
+
 // Consulta os esforços reais de cada modelo pelo `opencode acp`: abre uma
 // sessão descartável, troca o modelo e lê a opção `effort` devolvida. O
 // models.json em cache pode estar desatualizado (modelos novos ficam sem
@@ -384,8 +471,12 @@ export async function listModels({ bin, timeoutMs = 60_000, catalogPath = defaul
 }
 
 // ---- Pool de clientes ACP persistentes ----
-// Mantém um processo `opencode acp` aquecido por (bin, mode, cwd, hash das instruções).
-const acpPool = new Map();
+// Mantém processos `opencode acp` aquecidos por (bin, mode, cwd, hash das instruções).
+// Cada processo atende uma geração por vez: o OpenCode registra os servidores MCP
+// por nome no processo inteiro, então duas sessões juntas usariam o escopo (URL
+// com token) uma da outra.
+const acpPool = new Map(); // chave -> entries
+const SPARE_IDLE_MS = 5 * 60_000; // processo extra ocioso por isso é encerrado
 
 function hashText(text) {
   return crypto.createHash('sha1').update(String(text ?? '')).digest('hex').slice(0, 12);
@@ -409,10 +500,12 @@ function allowPermissionForMode(mode, params) {
   return select(pick(['reject_once', 'reject_always']));
 }
 
-function getOrCreateAcpEntry({ bin, mode, cwd, instructions, spawnImpl }) {
+// Entry livre da chave, ou uma nova se todas estiverem ocupadas.
+function getFreeAcpEntry({ bin, mode, cwd, instructions, spawnImpl }) {
   const key = `${bin}\0${mode}\0${cwd}\0${hashText(instructions)}`;
-  const existing = acpPool.get(key);
-  if (existing && !existing.closed) return existing;
+  const entries = acpPool.get(key) ?? [];
+  const free = entries.find((entry) => !entry.busy);
+  if (free) return free;
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-opencode-acp-'));
   const instructionFile = path.join(dir, 'instructions.md');
@@ -430,43 +523,56 @@ function getOrCreateAcpEntry({ bin, mode, cwd, instructions, spawnImpl }) {
     env,
     label: 'opencode',
     allowPermissions: mode === 'full',
+    recycleOnStuckCancel: true,
     spawnImpl,
   });
 
   const entry = {
-    key,
     client,
     dir,
-    instructionFile,
-    knownSessions: new Set(),
-    sessionModels: new Map(),
-    sessionEfforts: new Map(),
+    busy: false,
     closed: false,
+    spareTimer: null,
+    acquire() {
+      this.busy = true;
+      clearTimeout(this.spareTimer);
+    },
+    release() {
+      this.busy = false;
+      if (this.closed || acpPool.get(key)?.[0] === this) return; // o primeiro fica sempre quente
+      this.spareTimer = setTimeout(() => this.dispose(), SPARE_IDLE_MS);
+      this.spareTimer.unref?.();
+    },
     dispose() {
       if (this.closed) return;
       this.closed = true;
-      acpPool.delete(key);
+      clearTimeout(this.spareTimer);
+      const rest = (acpPool.get(key) ?? []).filter((other) => other !== this);
+      if (rest.length > 0) acpPool.set(key, rest);
+      else acpPool.delete(key);
       this.client.close();
       try { fs.rmSync(this.dir, { recursive: true, force: true }); } catch { /* já limpo */ }
     },
   };
 
-  acpPool.set(key, entry);
+  acpPool.set(key, [...entries, entry]);
   return entry;
 }
 
 export async function warmup({ bin, cwd, mode = 'web', extraPrompt = '' } = {}, spawnImpl) {
   if (resolveTransport() !== 'acp' || !bin || !cwd) return;
   const instructions = opencodeInstructions({ mode, workDir: cwd, extraPrompt });
-  const entry = getOrCreateAcpEntry({ bin, mode, cwd, instructions, spawnImpl });
+  const entry = getFreeAcpEntry({ bin, mode, cwd, instructions, spawnImpl });
   await entry.client.ensureReady();
 }
 
 export function close() {
-  for (const entry of [...acpPool.values()]) entry.dispose();
+  for (const entry of [...acpPool.values()].flat()) entry.dispose();
   acpPool.clear();
 }
 
+// `usage` do session/prompt: soma de todas as chamadas do prompt, com
+// `inputTokens` só da parte fora do cache. O registro leva a entrada total.
 function acpUsageRecords(usage, model) {
   if (!usage || typeof usage !== 'object') return [];
   const input = tokenNumber(usage.inputTokens ?? usage.input_tokens ?? usage.promptTokens);
@@ -474,9 +580,9 @@ function acpUsageRecords(usage, model) {
   const cacheRead = tokenNumber(usage.cachedReadTokens ?? usage.cacheReadTokens ?? usage.cache_read_input_tokens);
   const cacheWrite = tokenNumber(usage.cachedWriteTokens ?? usage.cacheWriteTokens ?? usage.cache_creation_input_tokens);
   if ([input, output, cacheRead, cacheWrite].every((v) => v == null)) return [];
-  const totalInput = input != null
-    ? input
-    : (cacheRead != null || cacheWrite != null ? Number(cacheRead ?? 0) + Number(cacheWrite ?? 0) : null);
+  const totalInput = [input, cacheRead, cacheWrite].some((v) => v != null)
+    ? Number(input ?? 0) + Number(cacheRead ?? 0) + Number(cacheWrite ?? 0)
+    : null;
   return [{
     model: model ?? null,
     inputTokens: totalInput,
@@ -486,70 +592,72 @@ function acpUsageRecords(usage, model) {
   }];
 }
 
-async function runAcpMode({
+async function runAcpMode(params, spawnImpl) {
+  const { bin, mode = 'web', cwd, instructions } = params;
+  const entry = getFreeAcpEntry({ bin, mode, cwd, instructions, spawnImpl });
+  entry.acquire(); // antes de qualquer await: outra geração não pega a mesma
+  try {
+    return await runOnAcpClient(entry.client, params);
+  } catch (err) {
+    // Travado em session/new, session/load etc.: o próximo uso abre outro processo.
+    if (err?.unresponsive) entry.client.close();
+    throw err;
+  } finally {
+    entry.release();
+  }
+}
+
+async function runOnAcpClient(client, {
   prompt,
   mode = 'web',
   sessionId,
   model,
   effort,
-  instructions,
   mcpUrl,
   cwd,
-  bin,
   timeoutMs = 600_000,
   idleTimeoutMs = 0,
   onEvent = () => {},
   signal,
-}, spawnImpl) {
-  const entry = getOrCreateAcpEntry({ bin, mode, cwd, instructions, spawnImpl });
-  const { client } = entry;
+}) {
   await client.ensureReady(signal);
 
   const mcpServers = mode === 'web' && mcpUrl
     ? [{ type: 'http', name: 'discord', url: mcpUrl, headers: [] }]
     : [];
 
+  // A sessão é sempre recarregada: o processo pode ser outro (reinício ou
+  // geração paralela), a URL do MCP muda por chamada, e a resposta traz o
+  // modelo e o esforço em vigor, sem depender de memória nossa.
+  const sessionOpts = { timeoutMs: Math.min(timeoutMs, 30_000), signal };
   let activeSessionId = sessionId && mode !== 'vision' ? sessionId : null;
+  let session;
   if (activeSessionId) {
-    // Se a sessão ainda não está quente neste processo ACP (ou se há MCP novo),
-    // tenta carregar via session/load; se o agente não suportar loadSession,
-    // sinaliza sessão inexistente para o bridge abrir uma nova limpa.
-    if (!entry.knownSessions.has(activeSessionId) || mcpServers.length > 0) {
-      if (client.capabilities?.loadSession === false) {
-        throw new Error(`session "${activeSessionId}" not found (loadSession indisponível no agente ACP)`);
-      }
-      await client.loadSession({ sessionId: activeSessionId, cwd, mcpServers }, { timeoutMs: Math.min(timeoutMs, 30_000), signal });
-      entry.knownSessions.add(activeSessionId);
+    // Sem loadSession, sinaliza sessão inexistente para o bridge abrir uma nova.
+    if (client.capabilities?.loadSession === false) {
+      throw new Error(`session "${activeSessionId}" not found (loadSession indisponível no agente ACP)`);
     }
+    session = await client.loadSession({ sessionId: activeSessionId, cwd, mcpServers }, sessionOpts);
   } else {
-    const created = await client.newSession({ cwd, mcpServers }, { timeoutMs: Math.min(timeoutMs, 30_000), signal });
-    activeSessionId = created.sessionId;
+    session = await client.newSession({ cwd, mcpServers }, sessionOpts);
+    activeSessionId = session.sessionId;
     if (!activeSessionId) throw new Error('opencode ACP session/new não retornou sessionId');
-    entry.knownSessions.add(activeSessionId);
   }
-
-  if (model && entry.sessionModels.get(activeSessionId) !== model) {
-    await client.setModel({ sessionId: activeSessionId, modelId: model }, { timeoutMs: Math.min(timeoutMs, 15_000), signal });
-    entry.sessionModels.set(activeSessionId, model);
-  }
-  if (effort != null && effort !== '' && entry.sessionEfforts.get(activeSessionId) !== effort) {
-    const optTimeout = { timeoutMs: Math.min(timeoutMs, 15_000), signal };
-    await client.setConfigOption({ sessionId: activeSessionId, configId: 'effort', value: String(effort) }, optTimeout)
-      .catch((err) => (err?.code === -32602
-        ? client.setConfigOption({ sessionId: activeSessionId, configId: 'reasoning_effort', value: String(effort) }, optTimeout).catch(() => null)
-        : null));
-    entry.sessionEfforts.set(activeSessionId, effort);
-  }
-
-  let accumulatedText = '';
-  let lastNonEmptyText = '';
-  let startedText = false;
-  let lastUsage = null;
-  let toolCount = 0;
 
   const emit = (ev) => {
     try { onEvent(ev); } catch { /* cosmético */ }
   };
+
+  const optionOpts = { timeoutMs: Math.min(timeoutMs, 15_000), signal };
+  const configOptions = await applyModel(client, { sessionId: activeSessionId, model, configOptions: session?.configOptions }, optionOpts);
+  const effortWarning = await applyEffort(client, { sessionId: activeSessionId, model, effort, configOptions }, optionOpts);
+  if (effortWarning) emit({ type: 'acp_warning', message: effortWarning });
+
+  let accumulatedText = '';
+  let lastNonEmptyText = '';
+  let startedText = false;
+  let contextUsed = null;
+  let toolCount = 0;
 
   emit({ type: 'acp_message_start' });
 
@@ -560,9 +668,14 @@ async function runAcpMode({
     idleTimeoutMs,
     signal,
     onPermission: (params) => allowPermissionForMode(mode, params),
-    onUpdate: (params) => {
+    onUpdate: (params, { interrupt }) => {
       const update = params?.update;
       if (!update) return;
+      const retryError = providerRetryError(providerRetry(update));
+      if (retryError) {
+        interrupt(retryError);
+        return;
+      }
       if (update.sessionUpdate === 'agent_message_chunk') {
         const chunk = update.content?.type === 'text'
           ? (update.content.text ?? '')
@@ -585,16 +698,15 @@ async function runAcpMode({
         startedText = false;
         emit({ type: 'acp_message_start' });
       }
-      if (update.sessionUpdate === 'usage_update' && update.usage) {
-        lastUsage = update.usage;
-      }
+      // Ocupação do contexto após a última chamada. O `cost` do mesmo evento é
+      // o acumulado da sessão, não desta geração, por isso não é usado.
+      if (update.sessionUpdate === 'usage_update') contextUsed = tokenNumber(update.used) ?? contextUsed;
       emit({ type: 'acp_update', update });
     },
   });
 
-  const usage = res?.usage ?? lastUsage;
-  const tokenUsage = acpUsageRecords(usage, model);
-  const contextTokens = tokenUsage.at(-1)?.inputTokens ?? 0;
+  const tokenUsage = acpUsageRecords(res?.usage, model);
+  const contextTokens = contextUsed ?? tokenUsage.at(-1)?.inputTokens ?? 0;
 
   return {
     text: accumulatedText || lastNonEmptyText,
@@ -602,7 +714,7 @@ async function runAcpMode({
     isError: false,
     subtype: res?.stopReason ?? 'end_turn',
     numTurns: toolCount + 1,
-    costUsd: Number.isFinite(usage?.cost) ? Number(usage.cost) : undefined,
+    costUsd: undefined, // estimado pelos tokens e pelo preço do modelo
     tokenUsage,
     contextTokens,
   };

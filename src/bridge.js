@@ -350,6 +350,8 @@ export const MODEL_UNAVAILABLE_ERROR_MESSAGE = '⚠️ O modelo selecionado não
 
 export const TIMEOUT_ERROR_MESSAGE = '⚠️ O modelo demorou tempo demais para responder e a requisição expirou. Tente de novo ou escolha outro modelo no `/model`.';
 
+export const PROVIDER_ERROR_MESSAGE = '⚠️ O provedor do modelo está com falha no momento; tentei algumas vezes e não deu. Tente de novo em instantes ou escolha outro modelo no `/model`.';
+
 const FREE_LIMIT_RE = /provider\.free-limit|free\s+(usage\s+)?limit(\s+reached)?|free[-\s_]?tier\s+limit/i;
 const RATE_LIMIT_RE = /rate[-\s_]?limit|too\s+many\s+requests|quota\s+exceeded|usage\s+limit|credit\s+balance|insufficient[_\s]+quota/i;
 const AUTH_ERROR_RE = /\bunauthorized\b|invalid\s+api\s+key|authentication\s+failed|not\s+authenticated/i;
@@ -399,6 +401,7 @@ export function formatFriendlyError(err) {
   }
   if (status === 401 || status === 403 || AUTH_ERROR_RE.test(text)) return AUTH_ERROR_MESSAGE;
   if (MODEL_UNAVAILABLE_RE.test(text)) return MODEL_UNAVAILABLE_ERROR_MESSAGE;
+  if (err?.code === 'PROVIDER_RETRY') return PROVIDER_ERROR_MESSAGE;
   if (TIMEOUT_ERROR_RE.test(text)) return TIMEOUT_ERROR_MESSAGE;
   return GENERIC_ERROR_MESSAGE;
 }
@@ -435,7 +438,8 @@ export function isTransientError(err) {
   if (err.name === 'AbortError') return false;
   // Modelo que travou sem atividade ou bateu no limite do plano gratuito não
   // ganha nova tentativa: repetir só seguraria a fila sem chance de sucesso.
-  if (err.code === 'IDLE_TIMEOUT') return false;
+  // PROVIDER_RETRY: o CLI já repetiu várias vezes antes de desistirmos.
+  if (err.code === 'IDLE_TIMEOUT' || err.code === 'PROVIDER_RETRY') return false;
   if (isFreeLimitError(err)) return false;
   const codeStatus = numericStatus(err.code);
   if (codeStatus != null && TRANSIENT_HTTP_STATUSES.has(codeStatus)) return true;
