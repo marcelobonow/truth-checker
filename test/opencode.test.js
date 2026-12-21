@@ -96,7 +96,7 @@ test('parseListedModels e listModels identificam modelos free, agrupam por prove
   const execFake = (file, args, opts, cb) => cb(null, 'opencode/big-pickle\nopencode/minimax-m2.5-free\nopenrouter/qwen/qwen3:free\nanthropic/claude-sonnet-4-5\nopencode-go/deepseek-v4.1-flash\n');
 
   // Sem catálogo em cache: ainda identifica free e agrupa por provedor.
-  const withoutCatalog = await oc.listModels({ bin: 'opencode', catalogPath: null }, execFake);
+  const withoutCatalog = await oc.listModels({ bin: 'opencode', catalogPath: null, probeEfforts: null }, execFake);
   assert.equal(withoutCatalog.catalogFound, false);
   assert.equal(withoutCatalog.models.length, 5);
   const free = withoutCatalog.models.find((m) => m.id === 'opencode/minimax-m2.5-free');
@@ -133,7 +133,7 @@ test('parseListedModels e listModels identificam modelos free, agrupam por prove
       },
     }), 'utf8');
 
-    const withCatalog = await oc.listModels({ bin: 'opencode', catalogPath }, execFake);
+    const withCatalog = await oc.listModels({ bin: 'opencode', catalogPath, probeEfforts: null }, execFake);
     assert.equal(withCatalog.catalogFound, true);
     const ds = withCatalog.models.find((m) => m.id === 'opencode-go/deepseek-v4.1-flash');
     assert.equal(ds.label, 'DeepSeek V4.1 Flash');
@@ -149,6 +149,30 @@ test('parseListedModels e listModels identificam modelos free, agrupam por prove
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('listModels: esforços via ACP sobrepõem o catálogo; falha na consulta mantém o catálogo', async () => {
+  const execFake = (file, args, opts, cb) => cb(null, 'opencode-go/deepseek-v4.1-flash\nopencode-go/glm-5.4\n');
+  const probe = async ({ ids }) => {
+    assert.deepEqual(ids, ['opencode-go/deepseek-v4.1-flash', 'opencode-go/glm-5.4']);
+    return new Map([['opencode-go/glm-5.4', ['low', 'high', 'max']]]);
+  };
+  const { models, catalogFound } = await oc.listModels({ bin: 'opencode', catalogPath: null, probeEfforts: probe }, execFake);
+  assert.equal(catalogFound, true);
+  assert.deepEqual(models.find((m) => m.id === 'opencode-go/glm-5.4').efforts, ['low', 'high', 'max']);
+  assert.deepEqual(models.find((m) => m.id === 'opencode-go/deepseek-v4.1-flash').efforts, []);
+
+  const failing = await oc.listModels({ bin: 'opencode', catalogPath: null, probeEfforts: async () => { throw new Error('acp caiu'); } }, execFake);
+  assert.equal(failing.models.length, 2);
+});
+
+test('effortsFromConfigOptions: lê a opção effort e ignora "default"', () => {
+  assert.deepEqual(oc.effortsFromConfigOptions([
+    { id: 'model', type: 'select', options: [] },
+    { id: 'effort', category: 'thought_level', options: [{ value: 'low' }, { value: 'high' }, { value: 'default' }] },
+  ]), ['low', 'high']);
+  assert.equal(oc.effortsFromConfigOptions([{ id: 'model', options: [] }]), null);
+  assert.equal(oc.effortsFromConfigOptions(undefined), null);
 });
 
 test('run (CLI): passa prompt por stdin, configura MCP/permissões via OPENCODE_CONFIG_CONTENT e parseia resultado', async () => {

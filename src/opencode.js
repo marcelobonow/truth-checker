@@ -335,7 +335,38 @@ export function parseListedModels(stdout, catalog = null) {
   });
 }
 
-export async function listModels({ bin, timeoutMs = 60_000, catalogPath = defaultCatalogPath() }, execImpl = execFile) {
+// Esforços de um `configOptions` ACP: a opção `effort` (category thought_level)
+// lista os níveis do modelo atual da sessão, mais "default" (= sem esforço).
+export function effortsFromConfigOptions(configOptions) {
+  const opt = (Array.isArray(configOptions) ? configOptions : [])
+    .find((o) => o?.id === 'effort' || o?.category === 'thought_level');
+  if (!opt || !Array.isArray(opt.options)) return null;
+  return opt.options.map((o) => String(o?.value ?? '')).filter((v) => v && v !== 'default');
+}
+
+// Consulta os esforços reais de cada modelo pelo `opencode acp`: abre uma
+// sessão descartável, troca o modelo e lê a opção `effort` devolvida. O
+// models.json em cache pode estar desatualizado (modelos novos ficam sem
+// esforço). Retorna Map<id, efforts[]> só com os modelos que responderam.
+export async function probeAcpEfforts({ bin, ids, cwd = os.tmpdir(), timeoutMs = 60_000, spawnImpl } = {}) {
+  const client = createAcpClient({ bin, args: ['acp'], cwd, env: process.env, label: 'opencode-models', spawnImpl });
+  const result = new Map();
+  try {
+    const opts = { timeoutMs: Math.min(timeoutMs, 30_000) };
+    const session = await client.newSession({ cwd, mcpServers: [] }, opts);
+    if (!session?.sessionId) return result;
+    for (const id of ids) {
+      const res = await client.setConfigOption({ sessionId: session.sessionId, configId: 'model', value: id }, opts).catch(() => null);
+      const efforts = effortsFromConfigOptions(res?.configOptions);
+      if (efforts) result.set(id, efforts);
+    }
+    return result;
+  } finally {
+    client.close();
+  }
+}
+
+export async function listModels({ bin, timeoutMs = 60_000, catalogPath = defaultCatalogPath(), probeEfforts = probeAcpEfforts }, execImpl = execFile) {
   const args = ['models'];
   const [file, fileArgs] = /\.m?js$/i.test(bin) ? [process.execPath, [bin, ...args]] : [bin, args];
   const stdout = await new Promise((resolve, reject) => {
@@ -344,7 +375,12 @@ export async function listModels({ bin, timeoutMs = 60_000, catalogPath = defaul
   const catalog = readCatalog(catalogPath);
   const models = parseListedModels(stdout, catalog);
   if (models.length === 0) throw new Error(`opencode models não retornou modelos: ${stdout.slice(0, 300)}`);
-  return { models, catalogFound: Boolean(catalog) };
+  // Esforços via ACP têm prioridade; falha na consulta mantém os do catálogo.
+  const live = probeEfforts
+    ? await probeEfforts({ bin, ids: models.map((m) => m.id), timeoutMs }).catch(() => null)
+    : null;
+  if (live) for (const model of models) if (live.has(model.id)) model.efforts = live.get(model.id);
+  return { models, catalogFound: Boolean(catalog) || Boolean(live?.size) };
 }
 
 // ---- Pool de clientes ACP persistentes ----
