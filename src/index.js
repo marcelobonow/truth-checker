@@ -8,7 +8,7 @@ import { createQueue } from './queue.js';
 import { createBatcher } from './batcher.js';
 import { createInflight } from './inflight.js';
 import { splitMessage } from './split.js';
-import { resolveMode, isTarget, skipReason, sessionKey, buildUserMessage, isNoReply, selectContext, parseDirective, sessionResetReason, hasText, mentionsByName, isDirectMessageToBot, streamingPreview } from './bridge.js';
+import { resolveMode, isTarget, skipReason, sessionKey, buildUserMessage, isNoReply, selectContext, parseDirective, sessionResetReason, hasText, mentionsByName, isDirectMessageToBot, isQuoteRequest, streamingPreview } from './bridge.js';
 import { selectBackend } from './backend.js';
 import { judge, compileDictionary } from './heuristic.js';
 import { parseDictionary } from './dicionario.js';
@@ -1334,11 +1334,13 @@ client.on(Events.MessageCreate, async (message) => {
     }
   }
   logger.info({ canal: where, autor: who, mencao: mentionsBot, reply: Boolean(message.reference) }, 'mensagem recebida');
-  // "@bot" + imagem anexada, ou "@bot" como reply (a citada pode ter imagem),
-  // segue mesmo sem texto: a imagem é analisada (só whitelist, só com menção).
+  // "@bot" + imagem anexada, ou "@bot" como reply (a citada pode ter imagem ou
+  // ser o próprio pedido), segue mesmo sem texto: a imagem é analisada (só
+  // whitelist, só com menção) e o reply pode pedir para responder à citação.
   const mayHaveImage = mentionsBot && item.target && config.images.max > 0 && (message.attachments.size > 0 || Boolean(message.reference));
+  const mayBeQuoteRequest = mentionsBot && Boolean(message.reference);
   const mayHaveFile = item.target && config.files.max > 0 && message.attachments.size > 0;
-  if (!hasText(message.content) && !mayHaveImage && !mayHaveFile) {
+  if (!hasText(message.content) && !mayHaveImage && !mayBeQuoteRequest && !mayHaveFile) {
     logger.info(`ignorada: sem texto (${message.attachments.size} anexo(s), ${message.embeds.length} embed(s))`);
     return;
   }
@@ -1676,9 +1678,11 @@ async function processBatchOwned({ items, run, feedback, last, target, dm, mode,
   const dropEarly = () => void discardPlaceholder(early.placeholder);
   const forced = items.some((i) => i.replyToBot || i.mentionsBot);
   // No modo estrito, menção/reply só permite que a mensagem chegue ao modelo;
-  // a própria mensagem ainda decide se há algo que mereça resposta.
+  // a própria mensagem ainda decide se há algo que mereça resposta. Exceção:
+  // reply que só marca o bot e cita uma mensagem traz o pedido na citação.
   // Na conversa privada, toda mensagem é dirigida ao bot.
-  const forceReply = dm || (forced && !config.mentionsAndRepliesOnly);
+  const quoteRequest = items.some(isQuoteRequest);
+  const forceReply = dm || quoteRequest || (forced && !config.mentionsAndRepliesOnly);
   // Fora do modo estrito, sem menção nem reply ao bot, o juiz local (CPU, sem
   // modelo) decide antes se vale gerar; recebe o contexto completo, não só o
   // novo. No modo estrito, a mensagem já foi filtrada na chegada.
@@ -1805,7 +1809,6 @@ async function processBatchOwned({ items, run, feedback, last, target, dm, mode,
       items, context, mentions,
       indexed: target,
       referenceTimestamp: last.createdTimestamp,
-      emphasizeQuote: backend.name === 'commandcode' || backend.name === 'codex' || backend.name === 'opencode',
       userPrompt: undefined, forceReply,
     });
     const ephemeralContext = [userPromptBlock(userPrompt), formatProfileForPrompt(memoryStore?.getProfile(userId) ?? null)].filter(Boolean).join('\n');
