@@ -4,7 +4,7 @@
 # Pensado para ser chamado por SSH (npm run deploy na máquina de desenvolvimento):
 #   ssh marcelo@<servidor> "bash ~/deploy_bot.sh"
 # Fica fora do repositório no servidor (cópia em ~/deploy_bot.sh) porque o
-# git pull abaixo poderia reescrever o script enquanto o bash ainda o lê.
+# git reset abaixo poderia reescrever o script enquanto o bash ainda o lê.
 #
 # Variáveis opcionais (padrões entre parênteses):
 #   BOT_REPO_DIR  (/external/projetos/bot)
@@ -45,7 +45,10 @@ fi
 log "Atualizando o código (origin/$BRANCH)"
 git fetch origin "$BRANCH"
 git checkout "$BRANCH"
-git pull --ff-only origin "$BRANCH"
+# O servidor só espelha o remoto: reset em vez de pull, para aceitar histórico
+# reescrito (amend/rebase + push forçado). O commit anterior fica no log.
+echo "Commit anterior: $(git log -1 --oneline)"
+git reset --hard "origin/$BRANCH"
 echo "Commit atual: $(git log -1 --oneline)"
 
 log "Instalando dependências"
